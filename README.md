@@ -10,3 +10,5 @@ Archive your AI conversations and memory locally, and prepare them for NotebookL
 - Experimentally publish through Google Docs and NotebookLM; full production publication remains unverified.
 
 [Detailed documentation](docs/README-full.md)
+
+[User Requirements](docs/USER-REQUIREMENTS.md)
