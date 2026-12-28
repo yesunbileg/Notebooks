@@ -1,0 +1,138 @@
+//! Native messaging input. The browser sends only normalized visible data.
+use crate::{
+    model::{Conversation, Message, Result, Role},
+    store::Store,
+};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing field".into())
+}
+fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
+    if v["version"] == 1 && v["op"].as_str().is_some_and(|s| s.starts_with("google-")) {
+        return crate::google::handle(root, v);
+    }
+    let service = match field(v, "service")? {
+        "claude" => "claude",
+        "claude_duet" => "claude_duet",
+        "gemini" => "gemini",
+        "ai_studio" => "ai_studio",
+        "chatgpt" => "chatgpt",
+        "chatgpt_dots" => "chatgpt_dots",
+        "chatgpt_codex" => "chatgpt_codex",
+        _ => return Err("unknown service".into()),
+    };
+    if v["version"] != 1 {
+        return Err("unsupported data".into());
+    }
+    if v["op"].as_str().is_some_and(|s| s.starts_with("sync-")) {
+        return crate::checkpoint::handle(root, v, service);
+    }
+    if v["op"] == "prepare" {
+        let mut store = Store::open_writer(root)?;
+        let built = crate::build::run(&mut store)?;
+        store.backup()?;
+        let count = crate::pack::run(&store)?;
+        return Ok(json!({"ok":true,"built":built,"documents":count}));
+    }
+    if v["op"] == "memory" {
+        return crate::memory::save(root, service, v);
+    }
+    if v["op"] == "file-receipts" {
+        return crate::files::check_receipts(root, v);
+    }
+    if v["op"] == "file-range-position" {
+        return crate::files::range_position(root, v);
+    }
+    if v["op"] == "file-chunk" || v["op"] == "file-range" {
+        return crate::files::save_chunk(root, v);
+    }
+    if v["op"] == "file" {
+        return crate::files::save(root, v);
+    }
+    if !v["op"].is_null() {
+        return Err("unknown operation".into());
+    }
+    let account = field(v, "account")?;
+    let id = field(v, "id")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut messages = Vec::new();
+    for row in v["messages"].as_array().ok_or("invalid messages")? {
+        let mid = field(row, "id")?;
+        if !seen.insert(mid) {
+            return Err("duplicate message".into());
+        }
+        let role = match field(row, "role")? {
+            "user" => Role::User,
+            "assistant" => Role::Ai,
+            _ => return Err("invalid role".into()),
+        };
+        let at_ms = if matches!(service, "gemini" | "chatgpt")
+            && row.get("at").is_some_and(Value::is_null)
+        {
+            i64::MIN
+        } else {
+            row["at"]
+                .as_i64()
+                .filter(|n| (0..=253402300799999).contains(n))
+                .ok_or("invalid time")?
+        };
+        messages.push(Message {
+            id: mid.into(),
+            role,
+            at_ms,
+            model: row["model"].as_str().map(str::to_owned),
+            effort: row["effort"].as_str().map(str::to_owned),
+            text: row["text"]
+                .as_str()
+                .filter(|s| !s.is_empty() || row["hasFile"] == true)
+                .ok_or("missing text")?
+                .into(),
+        });
+    }
+    if messages.is_empty() {
+        return Err("empty conversation".into());
+    }
+    let mut store = Store::open_writer(root)?;
+    let conversation = Conversation {
+        service,
+        account: account.into(),
+        id: id.into(),
+        title: v["title"].as_str().ok_or("invalid title")?.into(),
+        messages,
+    };
+    let counts = store.save(&conversation)?;
+    let tx = store.db.transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS branch_edge(conversation_id INTEGER NOT NULL REFERENCES conversation(id),child TEXT NOT NULL,parent TEXT,PRIMARY KEY(conversation_id,child)) WITHOUT ROWID")?;
+    for row in v["messages"].as_array().ok_or("missing messages")? {
+        tx.execute("INSERT OR REPLACE INTO branch_edge SELECT id,?,? FROM conversation WHERE service=? AND account=? AND native_id=?",rusqlite::params![field(row,"id")?,row["parent"].as_str(),service,account,id])?;
+    }
+    tx.commit()?;
+    Ok(json!({"ok":true,"new":counts.new,"changed":counts.changed,"skipped":counts.skipped}))
+}
+pub fn native(root: &std::path::Path) -> Result<()> {
+    let mut input = std::io::stdin().lock();
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let size = u32::from_le_bytes(len) as usize;
+    if size > 32 * 1024 * 1024 {
+        return Err("frame too large".into());
+    }
+    let mut data = vec![0; size];
+    input.read_exact(&mut data)?;
+    let result = match serde_json::from_slice::<Value>(&data) {
+        Ok(v) => match import(root, &v) {
+            Ok(ok) => ok,
+            Err(e) => json!({"ok":false,"error":e.to_string()}),
+        },
+        Err(e) => json!({"ok":false,"error":e.to_string()}),
+    };
+    let bytes = serde_json::to_vec(&result)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}

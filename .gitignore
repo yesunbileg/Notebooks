@@ -1,0 +1,12 @@
+/target/
+/Source/
+/*.tar.zst
+/*.zip
+/.env
+/.env.*
+/Memory/
+/.data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log

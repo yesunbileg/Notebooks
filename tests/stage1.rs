@@ -1,0 +1,301 @@
+//! The stage 1 exit criteria, run against the real binary.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("notebooks-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("codex/sessions/2026")).unwrap();
+        Self(dir)
+    }
+
+    fn run(&self, command: &str) -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_notebooks"))
+            .arg(command)
+            .env_remove("AGY_BACKUP_ROOTS")
+            .env("HOME", &self.0)
+            .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("AGY_HOME", self.0.join("agy"))
+            .env("NOTEBOOKS_HOME", self.0.join("Memory"))
+            .env("CODEX_HOME", self.0.join("codex"))
+            .env("XDG_DATA_HOME", self.0.join("data"))
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    fn outbox(&self) -> Vec<String> {
+        fs::read_dir(self.0.join("Memory/.data/outbox"))
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn append(path: &Path, text: &str) {
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn message(role: &str, text: &str) -> String {
+    let kind = if role == "user" {
+        "input_text"
+    } else {
+        "output_text"
+    };
+    format!(
+        "{{\"timestamp\":\"2026-12-27T08:59:00.000Z\",\"type\":\"response_item\",\"payload\":\
+         {{\"type\":\"message\",\"role\":\"{role}\",\"content\":[{{\"type\":\"{kind}\",\"text\":\"{text}\"}}]}}}}\n"
+    )
+}
+
+const META: &str = "{\"timestamp\":\"2026-12-27T08:59:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"s1\"}}\n";
+
+#[test]
+fn codex_is_idempotent_incremental_and_untouched() {
+    let sandbox = Sandbox::new("codex");
+    let source = sandbox.0.join("codex/sessions/2026/a.jsonl");
+    append(&source, META);
+    append(&source, &message("user", "first question"));
+    append(&source, &message("assistant", "first answer"));
+    let original = fs::read(&source).unwrap();
+
+    assert!(sandbox.run("setup").0);
+    assert!(
+        sandbox
+            .run("sync")
+            .1
+            .contains("New: 2  Changed: 0  Skipped: 0")
+    );
+    assert!(
+        sandbox
+            .run("sync")
+            .1
+            .contains("New: 0  Changed: 0  Skipped: 2")
+    );
+    assert_eq!(sandbox.run("build").1, "Built: 1\n");
+    assert_eq!(sandbox.run("build").1, "Built: 0\n");
+    assert_eq!(fs::read(&source).unwrap(), original);
+
+    append(&source, "{\"torn\":\n");
+    append(&source, &message("user", "second question"));
+    append(&source, "{\"half a li");
+    assert!(
+        sandbox
+            .run("sync")
+            .1
+            .contains("New: 1  Changed: 0  Skipped: 2")
+    );
+    assert_eq!(sandbox.run("build").1, "Built: 1\n");
+    let docs = sandbox.outbox();
+    let second = docs.iter().find(|d| d.contains("(Part 2)")).unwrap();
+    assert!(second.contains("[2026-12-27-16-59] USER\nsecond question"));
+    assert!(!second.contains("first answer"));
+}
+
+#[test]
+fn opencode_edit_becomes_a_revision_and_unknown_data_fails() {
+    let sandbox = Sandbox::new("opencode");
+    fs::create_dir_all(sandbox.0.join("data/opencode")).unwrap();
+    let db = rusqlite::Connection::open(sandbox.0.join("data/opencode/opencode.db")).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE session_v2(id TEXT, title TEXT, time_created INTEGER);
+           CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                                        time_created INTEGER, data TEXT);
+           CREATE TABLE session_part(message_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+           INSERT INTO session_v2 VALUES('s','Title',1);
+           INSERT INTO session_message VALUES('m','s','assistant',1,1,
+               '{"finish":"stop","model":{"id":"x","variant":"high"},"content":[]}');
+           INSERT INTO session_part VALUES('m',0,'tool','{}');
+           INSERT INTO session_part VALUES('m',1,'text','{"text":"old"}');"#,
+    )
+    .unwrap();
+    assert!(sandbox.run("setup").0);
+    assert!(sandbox.run("sync").1.contains("New: 1"));
+    sandbox.run("build");
+
+    db.execute_batch(r#"UPDATE session_part SET data='{"text":"new"}' WHERE ordinal=1;"#)
+        .unwrap();
+    assert!(sandbox.run("sync").1.contains("Changed: 1"));
+    sandbox.run("build");
+    assert!(
+        sandbox
+            .outbox()
+            .iter()
+            .any(|d| d.contains("шинэчилсэн\nnew"))
+    );
+
+    db.execute_batch(r#"INSERT INTO session_part VALUES('m',2,'mystery','{}');"#)
+        .unwrap();
+    let (ok, output) = sandbox.run("sync");
+    assert!(!ok);
+    assert!(output.contains("unknown part type"));
+}
+
+#[test]
+fn agy_and_compressed_codex_split_over_files() {
+    let sandbox = Sandbox::new("sources");
+    let logs = sandbox.0.join("agy/brain/a1/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    append(
+        &logs.join("transcript_full.jsonl"),
+        concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-10-19T01:10:20Z","content":"<USER_REQUEST>\nhello agy\n</USER_REQUEST>\n<ADDITIONAL_METADATA>noise</ADDITIONAL_METADATA>"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-10-19T01:10:21Z","content":"hi"}"#,
+            "\n"
+        ),
+    );
+    let sessions = sandbox.0.join("codex/sessions/2026");
+    let first = [META, &message("user", "one")].concat();
+    let packed = ruzstd::encoding::compress_to_vec(
+        first.as_bytes(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    fs::write(sessions.join("a.jsonl.zst"), packed).unwrap();
+    // The continuation repeats one message and adds one.
+    append(&sessions.join("b.jsonl"), &first);
+    append(&sessions.join("b.jsonl"), &message("assistant", "two"));
+
+    assert!(sandbox.run("setup").0);
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 4  Changed: 0  Skipped: 0"),
+        "{output}"
+    );
+    assert!(
+        sandbox
+            .run("sync")
+            .1
+            .contains("New: 0  Changed: 0  Skipped: 4")
+    );
+    assert_eq!(sandbox.run("build").1, "Built: 2\n");
+    let docs = sandbox.outbox().concat();
+    assert!(docs.contains("USER\nhello agy\n") && !docs.contains("noise"));
+}
+
+#[test]
+fn codex_backups_and_recovery_are_read_once() {
+    let sandbox = Sandbox::new("backups");
+    let session = [META, &message("user", "kept")].concat();
+    for dir in ["codex/backups/old", "state/codex-recovery/x"] {
+        fs::create_dir_all(sandbox.0.join(dir)).unwrap();
+        append(&sandbox.0.join(dir).join("s1.jsonl"), &session);
+    }
+    assert!(sandbox.run("setup").0);
+    assert!(sandbox.run("sync").1.contains("New: 1  Changed: 0"));
+    assert!(
+        sandbox
+            .run("sync")
+            .1
+            .contains("New: 0  Changed: 0  Skipped: 1")
+    );
+}
+
+#[test]
+fn lost_threads_keep_prompts_and_skill_blocks_are_dropped() {
+    let sandbox = Sandbox::new("lost");
+    let codex = sandbox.0.join("codex");
+    let db = rusqlite::Connection::open(codex.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT, name TEXT, title TEXT, first_user_message TEXT, created_at INTEGER);
+         INSERT INTO threads VALUES('h','','','first',1);
+         INSERT INTO threads VALUES('f','','','only first',1);",
+    )
+    .unwrap();
+    append(
+        &codex.join("history.jsonl"),
+        "{\"session_id\":\"h\",\"ts\":2,\"text\":\"typed\"}\n",
+    );
+    let skill = message("user", "<skill>\\n<name>x</name>\\nbody\\n</skill>");
+    append(
+        &codex.join("sessions/2026/a.jsonl"),
+        &[META, &skill, &message("user", "real")].concat(),
+    );
+
+    assert!(sandbox.run("setup").0);
+    let (ok, output) = sandbox.run("sync");
+    assert!(ok && output.contains("New: 3  Changed: 0"), "{output}");
+    sandbox.run("build");
+    let docs = sandbox.outbox().concat();
+    assert!(docs.contains("typed") && docs.contains("only first") && !docs.contains("<skill>"));
+}
+
+#[test]
+fn long_unicode_message_is_lossless_and_bounded() {
+    let sandbox = Sandbox::new("split");
+    let path = sandbox.0.join("codex/sessions/a.jsonl");
+    append(&path, META);
+    let body = "😀Ө".repeat(750_000);
+    append(&path, &message("assistant", &body));
+    append(&path, &message("user", "done"));
+    assert!(sandbox.run("setup").0);
+    assert!(sandbox.run("sync").0);
+    assert_eq!(sandbox.run("build").1, "Built: 3\n");
+    let mut docs = sandbox.outbox();
+    docs.sort_by_key(|d| d.lines().nth(1).unwrap().to_owned());
+    assert!(docs.iter().all(|d| d.encode_utf16().count() <= 1_000_000));
+    assert_eq!(
+        docs.iter()
+            .flat_map(|d| d.lines())
+            .filter(|l| l.starts_with(['😀', 'Ө']))
+            .collect::<String>(),
+        body
+    );
+    assert_eq!(sandbox.run("build").1, "Built: 0\n");
+    assert!(sandbox.run("status").1.contains("Pending: 0"));
+}
+
+#[test]
+fn metadata_is_separate_and_agy_backup_is_incremental() {
+    let s = Sandbox::new("activity");
+    let path = s.0.join("codex/sessions/t.jsonl");
+    append(&path, META);
+    append(&path, &message("user", "keep"));
+    append(
+        &path,
+        concat!(
+            r#"{"timestamp":"2026-10-19T01:10:20Z","type":"event_msg","payload":{"type":"task_started","turn_id":"x"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-10-19T01:10:21Z","type":"response_item","payload":{"type":"function_call","name":"read","arguments":"private_argument","call_id":"42"}}"#,
+            "\n"
+        ),
+    );
+    let log = s.0.join("agy/backups/old/brain/a/.system_generated/logs");
+    fs::create_dir_all(&log).unwrap();
+    append(
+        &log.join("transcript_full.jsonl"),
+        concat!(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-10-19T01:10:21Z","content":"backup text","tool_calls":[{"name":"test","args":"private_argument"}]}"#,
+            "\n"
+        ),
+    );
+    assert!(s.run("setup").0);
+    for _ in 0..2 {
+        assert!(s.run("sync").0);
+        assert!(s.run("status").1.contains("Activity records: 3"));
+    }
+    assert!(s.run("build").0);
+    let docs = s.outbox().concat();
+    assert!(
+        docs.contains("backup text") && docs.contains("keep") && !docs.contains("private_argument")
+    );
+    assert_eq!(fs::read_dir(s.0.join("Memory/Files")).unwrap().count(), 0);
+}

@@ -1,0 +1,226 @@
+// Only the selected authenticated ChatGPT account. No session values leave this function.
+async function chatgpt(op,expected,id){
+ const check=(v,reason)=>{if(!v)throw Error(reason?"Unrecognized ChatGPT response: "+reason:"Unrecognized ChatGPT response");};
+ check(location.origin==="https://chatgpt.com","origin");
+ const CHUNK=4*1024*1024;
+ const FETCH_TIMEOUT_MS=30000;
+ const SESSION_CACHE_TTL_MS=45000;
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ const isTransientStatus=st=>st===429||st===500||st===502||st===503||st===504;
+ const isTransientErr=e=>e?.name==="AbortError"||e?.name==="TimeoutError"||e?.name==="TypeError"||/timed out|network|fetch/i.test(String(e?.message||e));
+ async function fetchWithRetry(url,opts,label,retries=2){
+  let lastErr;
+  for(let attempt=0;attempt<=retries;attempt++){
+   try{
+    const r=await fetch(url,{...opts,signal:AbortSignal.timeout(FETCH_TIMEOUT_MS)});
+    if(isTransientStatus(r.status)&&attempt<retries){
+     const ra=Number(r.headers.get("retry-after"));
+     const wait=Number.isFinite(ra)&&ra>0&&ra<=10?ra*1000:800*Math.pow(2,attempt);
+     await sleep(wait);
+     continue;
+    }
+    return r;
+   }catch(e){
+    lastErr=e;
+    if(!isTransientErr(e)||attempt>=retries)throw Error("ChatGPT fetch failed ("+label+"): "+(e?.message||String(e)));
+    await sleep(800*Math.pow(2,attempt));
+   }
+  }
+  throw Error("ChatGPT fetch failed ("+label+"): "+(lastErr?.message||String(lastErr)));
+ }
+ const encode=blob=>new Promise((resolve,reject)=>{
+  const reader=new FileReader();reader.onerror=reject;reader.onload=()=>resolve(reader.result.split(",")[1]);reader.readAsDataURL(blob);
+ });
+ if(op==="file-chunk"){
+  const pending=window.__notebooksTransfer;
+  check(pending&&pending.token===id.transfer&&pending.meta.account===expected&&pending.meta.service==="chatgpt"&&
+    Number.isSafeInteger(id.offset)&&id.offset>=0&&id.offset%CHUNK===0&&id.offset<pending.meta.size,"file-chunk-state");
+  const end=Math.min(id.offset+CHUNK,pending.meta.size);
+  let result;
+  if(pending.meta.ranged===true){
+   const u=new URL(pending.url);check(u.origin===location.origin&&u.pathname==="/backend-api/estuary/content","file-chunk-url");
+   const r=await fetchWithRetry(u,{headers:{Range:"bytes="+id.offset+"-"+(end-1)},redirect:"error",cache:"no-store"},"file-chunk");
+   check(r.status===206&&r.headers.get("content-range")==="bytes "+id.offset+"-"+(end-1)+"/"+pending.meta.size,"file-chunk-range-status:"+r.status);
+   const tag=r.headers.get("etag");check(typeof tag==="string"&&!tag.startsWith("W/"),"file-chunk-etag");if(id.offset===0)pending.tag=tag;else check(tag===pending.tag,"file-chunk-etag-changed");
+   const blob=await r.blob();check(blob.size===end-id.offset,"file-chunk-size");
+   const chunkSha=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await blob.arrayBuffer())),b=>b.toString(16).padStart(2,"0")).join("");
+   const {ranged,chunked,transfer,...meta}=pending.meta;
+   result={...meta,op:"file-range",offset:id.offset,chunkSha,data:await encode(blob)};
+  }else{
+   result={...pending.meta,op:"file-chunk",offset:id.offset,data:await encode(pending.blob.slice(id.offset,end))};
+  }
+  if(end===pending.meta.size)delete window.__notebooksTransfer;
+  return result;
+ }
+ const fetchSession=async()=>{
+  const r=await fetchWithRetry("/api/auth/session",{cache:"no-store",redirect:"error"},"session");check(r.ok,"session-http:"+r.status);
+  const s=await r.json();
+  check(typeof s.accessToken==="string"&&s.accessToken.length>0&&typeof s.account?.id==="string"&&s.account.id.length>0&&typeof s.user?.id==="string","session-shape");
+  return s;
+ };
+ const freshAuthOp=op==="identify"||op==="account-info"||op==="list"||op==="memory";
+ const cache=window.__notebooksChatgptAuth;
+ const cacheValid=!freshAuthOp&&cache&&cache.accountId===expected&&(Date.now()-cache.at)<SESSION_CACHE_TTL_MS;
+ let s,key,userId,email;
+ const makeHeaders=(tok,acct)=>({Authorization:"Bearer "+tok,"chatgpt-account-id":acct});
+ async function getRaw(path,hdrs){
+  const u=new URL(path,location.origin);check(u.origin===location.origin&&u.pathname.startsWith("/backend-api/"),"api-path");
+  return fetchWithRetry(u,{headers:hdrs,cache:"no-store",redirect:"error"},"api:"+u.pathname.split("/").slice(0,4).join("/"));
+ }
+ async function verifyAccount(tok,acct){
+  const r=await getRaw("/backend-api/accounts/check/v4-2023-04-27",makeHeaders(tok,acct));
+  check(r.ok&&r.headers.get("content-type")?.includes("json"),"api-http:"+r.status+":/backend-api/accounts/check");
+  const accounts=await r.json();
+  check(Object.values(accounts.accounts||{}).some(a=>a.account?.account_id===acct&&a.account.is_deactivated===false),"account-inactive");
+ }
+ async function refreshAuth(){
+  const ns=await fetchSession();
+  const nk=ns.account.id;
+  await verifyAccount(ns.accessToken,nk);
+  window.__notebooksChatgptAuth={accessToken:ns.accessToken,accountId:nk,userId:ns.user.id,email:typeof ns.user.email==="string"?ns.user.email:"",at:Date.now()};
+  return window.__notebooksChatgptAuth;
+ }
+ if(cacheValid){
+  key=cache.accountId;userId=cache.userId;email=cache.email;
+  s={accessToken:cache.accessToken,account:{id:key},user:{id:userId,email}};
+ }else{
+  const a=await refreshAuth();
+  key=a.accountId;userId=a.userId;email=a.email;
+  s={accessToken:a.accessToken,account:{id:key},user:{id:userId,email}};
+ }
+ let headers=makeHeaders(s.accessToken,key);
+ async function get(path){
+  let r=await getRaw(path,headers);
+  if(r.status===401&&cacheValid){
+   delete window.__notebooksChatgptAuth;
+   const a=await refreshAuth();
+   check(a.accountId===expected&&a.userId===userId,"session-changed");
+   s={accessToken:a.accessToken,account:{id:a.accountId},user:{id:a.userId,email:a.email}};
+   headers=makeHeaders(s.accessToken,a.accountId);
+   r=await getRaw(path,headers);
+  }
+  const u=new URL(path,location.origin);
+  check(r.ok&&r.headers.get("content-type")?.includes("json"),"api-http:"+r.status+":"+u.pathname.split("/").slice(0,4).join("/"));
+  return r.json();
+ }
+ if(op==="identify")return key;
+ if(op==="account-info")return {id:key,label:email};
+ check(expected===key,"account-mismatch");
+ const validId=x=>typeof x==="string"&&/^[A-Za-z0-9_-]{1,180}$/.test(x);
+ const validate=async()=>{const current=await fetchSession();check(current.account.id===key&&current.user.id===userId,"session-changed");};
+ if(op==="memory"){
+  const mem=await get("/backend-api/memories?include_memory_entries=true");
+  check(Array.isArray(mem.memories),"memory-array");
+  const saved=mem.memories
+   .filter(m=>m&&typeof m.id==="string"&&typeof m.content==="string"&&m.status!=="deleted")
+   .sort((a,b)=>a.id.localeCompare(b.id))
+   .map(m=>({id:m.id,content:m.content,updated_at:m.updated_at??m.last_updated??null,gizmo_id:m.gizmo_id??null,labels:Array.isArray(m.labels)?m.labels:[]}));
+  const savedText=saved.length?saved.map(m=>"["+m.id+(m.status?" "+m.status:"")+(m.updated_at?" "+m.updated_at:"")+"]\n"+m.content).join("\n\n"):"";
+  const ci=await get("/backend-api/user_system_messages");
+  check(typeof ci.about_user_message==="string"&&typeof ci.about_model_message==="string","memory-ci-shape");
+  const ciLines=[];
+  for(const [k,label] of [
+   ["name_user_message","Name"],
+   ["role_user_message","Role"],
+   ["about_user_message","About user"],
+   ["about_model_message","About model"],
+   ["traits_model_message","Traits"],
+   ["other_user_message","Other"],
+   ["personality_type_selection","Personality"]
+  ]){
+   if(typeof ci[k]==="string"&&ci[k].trim())ciLines.push(label+": "+ci[k]);
+  }
+  const ciText=ciLines.length?"Enabled: "+String(Boolean(ci.enabled))+"\n"+ciLines.join("\n\n"):"";
+  await validate();
+  return {op:"memory",version:1,service:"chatgpt",account:key,entries:{saved_memory:savedText,custom_instructions:ciText}};
+ }
+ if(op==="list"){
+  const ids=new Set();
+  function add(items){check(Array.isArray(items),"list-items");for(const item of items){check(validId(item.id),"list-item-id");ids.add(item.id);}}
+  for(const archived of [false,true]){
+   let offset=0,total;const seen=new Set();
+   do{
+    const j=await get("/backend-api/conversations?offset="+offset+"&limit=100&order=updated&is_archived="+archived);
+    check(j.offset===offset&&Number.isSafeInteger(j.total)&&j.total>=0&&Array.isArray(j.items),"list-page-shape:"+archived);
+    total=j.total;for(const item of j.items){check(!seen.has(item.id),"list-dup-id");seen.add(item.id);}
+    add(j.items);offset+=j.items.length;
+    check(offset<=total&&offset<=100000&&(offset===total||j.items.length>0),"list-offset-bound");
+   }while(offset<total);
+  }
+  let cursor=null;const cursors=new Set(),projects=new Set();
+  do{
+   const j=await get("/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=0"+(cursor===null?"":"&cursor="+encodeURIComponent(cursor)));
+   check(Array.isArray(j.items)&&("cursor" in j),"project-list-shape");
+   for(const x of j.items){check(validId(x.gizmo?.gizmo?.id),"project-id");projects.add(x.gizmo.gizmo.id);}
+   cursor=j.cursor;check(cursor===null||["string","number"].includes(typeof cursor)&&!cursors.has(String(cursor)),"project-cursor");cursors.add(String(cursor));
+  }while(cursor!==null);
+  for(const project of projects){
+   let c=0;const seen=new Set();
+   do{
+    const j=await get("/backend-api/gizmos/"+project+"/conversations?limit=28&cursor="+encodeURIComponent(c));
+    check("cursor" in j,"project-conv-cursor");add(j.items);seen.add(String(c));c=j.cursor;
+    check(c===null||["string","number"].includes(typeof c)&&!seen.has(String(c)),"project-conv-cursor-loop");
+   }while(c!==null);
+  }
+  await validate();return [...ids];
+ }
+ if(op==="file"){
+  const f=id;check(validId(f.id)&&validId(f.cid)&&typeof f.name==="string"&&Number.isSafeInteger(f.size)&&f.size>=0,"file-req-shape");
+  const prior=window.__notebooksTransfer;
+  if(prior?.meta.ranged===true&&typeof prior.tag==="string"&&!prior.tag.startsWith("W/")&&prior.meta.account===key&&prior.meta.id===f.cid&&prior.meta.source_id===f.id&&prior.meta.mid===f.mid&&prior.meta.name===f.name&&prior.meta.at===f.at&&prior.meta.size===f.size){
+   await validate();return {...prior.meta,resumable:true};
+  }
+  const j=await get("/backend-api/files/download/"+f.id+"?download_intent=false&inline=true");
+  check(j.status==="success"&&typeof j.download_url==="string","file-download-meta");
+  const u=new URL(j.download_url,location.origin);check(u.origin===location.origin&&u.pathname==="/backend-api/estuary/content","file-download-url");
+  const base={version:1,op:"file",service:"chatgpt",account:key,id:f.cid,mid:f.mid,name:f.name,at:f.at,size:f.size};
+  if(f.size>CHUNK){
+   await validate();
+   const token=crypto.randomUUID(),meta={...base,source_id:f.id,ranged:true,chunked:true,transfer:token};
+   window.__notebooksTransfer={token,url:u.href,meta};
+   return meta;
+  }
+  const r=await fetchWithRetry(u,{redirect:"error",cache:"no-store"},"file:"+f.id);check(r.ok,"file-http:"+r.status);
+  const blob=await r.blob();check(blob.size===f.size,"file-size");
+  if(!cacheValid)await validate();
+  const sha=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await blob.arrayBuffer())),b=>b.toString(16).padStart(2,"0")).join("");
+  return {...base,sha,data:await encode(blob)};
+ }
+ check(op==="read"&&validId(id),"read-op");
+ const detail=await get("/backend-api/conversation/"+id);
+ check(detail.conversation_id===id&&detail.mapping&&typeof detail.title==="string","read-detail-shape:"+id);
+ const messages=[],refs=[];let rawMsgNodes=0;
+ for(const [nid,node] of Object.entries(detail.mapping)){
+  check(node.id===nid&&Array.isArray(node.children)&&("parent" in node),"node-shape:"+id);
+  const m=node.message;if(!m)continue;
+  rawMsgNodes++;
+  const role=m.author?.role,kind=m.content?.content_type;
+  if(["system","developer","tool"].includes(role)||m.metadata?.is_visually_hidden_from_conversation===true||["analysis","confidence","justify","internal","hidden"].includes(m.channel)||["thoughts","reasoning_recap"].includes(kind)||(m.recipient!=null&&m.recipient!=="all"))continue;
+  check(["user","assistant"].includes(role)&&validId(m.id)&&m.id===nid,"msg-role-or-id:"+id+":"+String(role));
+  const a=m.metadata?.attachments??[];check(Array.isArray(a),"msg-attachments:"+id);
+  check(["text","multimodal_text"].includes(kind)&&Array.isArray(m.content.parts),"msg-content-kind:"+id+":"+String(kind));
+  const parts=[];
+  for(const p of m.content.parts){
+   if(typeof p==="string")parts.push(p);
+   else if(kind==="multimodal_text"&&p?.content_type==="audio_transcription"&&typeof p.text==="string"){
+    if(p.text.length)parts.push(p.text);
+   }else if(kind==="multimodal_text"&&p?.content_type==="real_time_user_audio_video_asset_pointer"){
+    check((p.audio_asset_pointer==null||typeof p.audio_asset_pointer==="object")&&(p.frames_asset_pointers==null||Array.isArray(p.frames_asset_pointers)),"msg-realtime-av:"+id);
+   }else{
+    check(kind==="multimodal_text"&&["image_asset_pointer","audio_asset_pointer"].includes(p?.content_type)&&typeof p.asset_pointer==="string"&&a.some(f=>p.asset_pointer.endsWith(f.id)),"msg-part:"+id+":"+String(kind)+":"+String(p?.content_type));
+   }
+  }
+  const at=m.create_time===null?null:Math.floor(m.create_time*1000);
+  check(at===null||Number.isSafeInteger(at)&&at>=0,"msg-time:"+id);
+  for(const f of a){
+   check(validId(f.id)&&typeof f.name==="string"&&f.name.length>0&&Number.isSafeInteger(f.size)&&f.size>=0&&at!==null,"msg-attachment-meta:"+id);
+   refs.push({id:f.id,cid:id,mid:m.id,name:f.name,size:f.size,at});
+  }
+  const text=parts.join("\n");
+  if(text.length||a.length)messages.push({id:m.id,parent:node.parent,role,at,text,hasFile:a.length>0,model:typeof m.metadata?.model_slug==="string"?m.metadata.model_slug:null,effort:typeof m.metadata?.thinking_effort==="string"?m.metadata.thinking_effort:null});
+ }
+ messages.sort((a,b)=>(a.at??0)-(b.at??0));
+ if(!cacheValid)await validate();
+ const sourceCount=messages.length===0&&refs.length===0&&rawMsgNodes===0?0:Object.keys(detail.mapping).length;
+ return {version:1,service:"chatgpt",account:key,id,title:detail.title,sourceCount,messages,refs,files:refs.length};
+}

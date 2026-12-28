@@ -1,0 +1,110 @@
+// Shared private-API import for Playwriter and the extension. Persistent state lives in Rust.
+async function syncBatch({service,account,invoke,send,restart=false,limit=3,progress=()=>{},fileLimit=null,rateLimit=null}){
+ const host=async data=>{
+  if((data.account!==undefined&&data.account!==account)||(data.service!==undefined&&data.service!==service))throw Error("Native account binding mismatch");
+  const result=await send({...data,version:1,service,account});
+  if(result?.ok!==true)throw Error(result?.error?"Native host rejected operation: "+result.error:"Native host rejected operation");
+  return result;
+ };
+ const call=async(op,id,item)=>{
+  if(typeof rateLimit==="function")return rateLimit(()=>invoke(op,id,item),op);
+  return invoke(op,id,item);
+ };
+ const withFileSlot=async fn=>{
+  if(typeof fileLimit==="function")return fileLimit(fn);
+  return fn();
+ };
+ let job=await host({op:"sync-state"});
+ if(restart||job.run===null){
+  if(service==="claude"||service==="claude_duet"||service==="chatgpt"||service==="chatgpt_dots"||service==="chatgpt_codex"||service==="gemini"){
+   const mem=await call("memory",account);
+   if(mem?.op!=="memory"||mem.service!==service||mem.account!==account)throw Error("Memory identity mismatch");
+   await host(mem);
+  }
+  const items=await call("list",account);
+  if(!Array.isArray(items))throw Error("Unrecognized inventory");
+  job=await host({op:"sync-start",items});
+ }
+ const report={total:job.total,done:job.done,attempted:0,new:0,changed:0,skipped:0,empty:0,filesVerified:0,filesSkipped:0,linked:0,filesPending:0,prepared:job.prepared};
+ const refDescriptor=ref=>{
+  const native_ref=typeof ref?.native_ref==="string"&&ref.native_ref?ref.native_ref
+   :typeof ref?.source_id==="string"&&ref.source_id?ref.source_id
+   :typeof ref?.id==="string"&&ref.id?ref.id
+   :typeof ref?.image==="string"&&ref.image?ref.image
+   :typeof ref?.path==="string"&&ref.path?ref.path:"";
+  if(!native_ref||typeof ref?.name!=="string"||!ref.name||!Number.isSafeInteger(ref?.size)||ref.size<0||!Number.isSafeInteger(ref?.at)||ref.at<0)return null;
+  return {native_ref,mid:typeof ref.mid==="string"?ref.mid:"",name:ref.name,size:ref.size,at:ref.at};
+ };
+ progress(report);
+ if(job.prepared)return report;
+ for(const item of job.pending.slice(0,limit)){
+  const cid=typeof item==="string"?item:item.id;
+  const data=await call("read",account,item);
+  if(data.id!==cid||data.account!==account||data.service!==service||!Array.isArray(data.messages))throw Error("Chat identity changed");
+  const {refs=[],...chat}=data;
+  if(!Array.isArray(refs)||data.files!==refs.length)throw Error("Incomplete file inventory");
+  const empty=data.sourceCount===0;
+  if(empty&&(chat.messages.length||refs.length))throw Error("Inconsistent empty chat");
+  if(!empty){
+   if(!chat.messages.length)throw Error("No readable messages");
+   const saved=await host(chat);
+   const descs=refs.map(refDescriptor);
+   const verifiedIdx=new Set();
+   if(refs.length&&descs.every(Boolean)){
+    const rc=await host({op:"file-receipts",id:cid,refs:descs});
+    if(Array.isArray(rc.verified)){
+     for(const v of rc.verified){
+      const d=descs[v.index];
+      if(d&&v.native_ref===d.native_ref&&v.size===d.size&&typeof v.file_id==="string"&&typeof v.sha256==="string"&&v.file_id===v.sha256.slice(0,12)){
+       verifiedIdx.add(v.index);
+      }
+     }
+    }
+   }
+   for(let ri=0;ri<refs.length;ri++){
+    if(verifiedIdx.has(ri)){
+     report.filesVerified++;report.filesSkipped++;
+     progress(report);
+     continue;
+    }
+    const ref=refs[ri],desc=descs[ri];
+    await withFileSlot(async()=>{
+     const file=await call("file",account,ref);
+     if(file.id!==cid||file.account!==account||file.service!==service)throw Error("File identity changed");
+     const bind=desc?{native_ref:desc.native_ref}:{};
+     let stored;
+     if(file.chunked===true){
+      const CHUNK=4*1024*1024;
+      if(!Number.isSafeInteger(file.size)||file.size<=CHUNK||typeof file.transfer!=="string")throw Error("Invalid file transfer");
+      let start=0;
+      if(file.ranged===true&&file.resumable===true){
+       const state=await host({...file,...bind,op:"file-range-position"});
+       start=state.next;
+       if(!Number.isSafeInteger(start)||start<0||start>=file.size||start%CHUNK!==0)throw Error("Invalid range checkpoint");
+      }
+      for(let offset=start;offset<file.size;offset+=CHUNK){
+       const piece=await call("file-chunk",account,{transfer:file.transfer,offset});
+       if(piece.op!==(file.ranged===true?"file-range":"file-chunk")||piece.offset!==offset||["service","account","id","mid","name","size","at","sha","source_id"].some(k=>piece[k]!==file[k]))throw Error("Chunk identity changed");
+       stored=await host({...piece,...bind});
+       if(stored.next!==Math.min(offset+CHUNK,file.size))throw Error("Chunk acknowledgement mismatch");
+       report.fileBytes=stored.next;report.fileTotalBytes=file.size;progress(report);
+      }
+     }else stored=await host({...file,...bind});
+     const sha=file.ranged===true?stored.sha256:file.sha;
+     if(typeof sha!=="string"||stored.id!==sha.slice(0,12))throw Error("File digest mismatch");
+     report.filesVerified++;report.linked+=stored.linked;
+    });
+   }
+   for(const k of ["new","changed","skipped"])report[k]+=saved[k];
+  }else report.empty++;
+  await host({op:"sync-ack",run:job.run,id:cid,empty});
+  report.done++;report.attempted++;
+  progress(report);
+ }
+ if(report.done===report.total){
+  const {built,documents}=await host({op:"sync-finish",run:job.run});
+  Object.assign(report,{built,documents,prepared:true});
+  progress(report);
+ }
+ return report;
+}
