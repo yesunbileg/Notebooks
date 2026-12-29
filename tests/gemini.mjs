@@ -83,24 +83,58 @@ test("gemini adapter extracts timestamps, models, branch parents, fileMeta, save
   imgTurn[4] = [1798443118, 999000000];
 
   const gemini = makeGeminiEnv(acct, "user@example.com", {
-    ZKcapf: args => args.length === 1
-      ? [[["id2", "Second fact"], ["id1", "First fact"]], "next-mem"]
-      : [[["id3", "Third fact"]], null],
-    MaZiqc: args => args.length === 1
-      ? [null, "p2", [["c_1", "First Chat", null, null, null, [1798443118, 500000000]]]]
-      : [null, null, [["c_2", "Empty Chat", null, null, null, [1798443000, 0]]]],
+    ZKcapf: args =>
+      args.length === 1
+        ? [
+            [
+              ["id2", "Second fact"],
+              ["id1", "First fact"],
+            ],
+            "next-mem",
+          ]
+        : [[["id3", "Third fact"]], null],
+    MaZiqc: args =>
+      args.length === 1
+        ? [null, "p2", [["c_1", "First Chat", null, null, null, [1798443118, 500000000]]]]
+        : [null, null, [["c_2", "Empty Chat", null, null, null, [1798443000, 0]]]],
     hNvQHb: args => {
       if (args[0] === "c_2") return [[], null];
       if (args[2] === null) return [[imgTurn], "turn-p2"];
-      return [[
+      return [
         [
-          ["c_1", "r_1"],
-          null,
-          ["Hello"],
-          [[["rc_1", ["First answer"]]], null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "3.5 Flash-Lite"],
-          [1798443100, 250000000],
+          [
+            ["c_1", "r_1"],
+            null,
+            ["Hello"],
+            [
+              [["rc_1", ["First answer"]]],
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              "3.5 Flash-Lite",
+            ],
+            [1798443100, 250000000],
+          ],
         ],
-      ], null];
+        null,
+      ];
     },
   });
 
@@ -181,9 +215,14 @@ test("gemini captures multiple candidate branches, file-only turns, and /u/N/ co
   const t3 = Array(22).fill(null);
   t3[0] = [cand1, cand2, cand3];
   t3[21] = "4 Hydrogen";
-  const gemini = makeGeminiEnv(acct, "u@example.com", {
-    hNvQHb: () => [[[["c_b", "r_1"], null, ["Prompt"], t3, [1798443200, 0]]], null],
-  }, { pathname: "/u/2/app" });
+  const gemini = makeGeminiEnv(
+    acct,
+    "u@example.com",
+    {
+      hNvQHb: () => [[[["c_b", "r_1"], null, ["Prompt"], t3, [1798443200, 0]]], null],
+    },
+    { pathname: "/u/2/app" },
+  );
 
   const res = await gemini("read", acct, { id: "c_b", title: "Branches" });
   assert.ok(gemini._seenUrls[0].startsWith("https://gemini.google.com/u/2/_/BardChatUi/data/batchexecute"));
@@ -217,11 +256,18 @@ test("gemini distinguishes genuinely empty saved_info from malformed responses a
   const badReadCursor = makeGeminiEnv(acct, "u@example.com", { hNvQHb: () => [[], { bad: true }] });
   await assert.rejects(() => badReadCursor("read", acct, { id: "c_1", title: "T" }), /Unsupported Gemini response/);
 
-  const switchGem = makeGeminiEnv(acct, "u@example.com", {
-    MaZiqc: () => [null, null, []],
-  }, {
-    onFetch: (_rpc, _args, ctx) => { ctx.window.WIZ_global_data.S06Grb = "999999999999999999999"; },
-  });
+  const switchGem = makeGeminiEnv(
+    acct,
+    "u@example.com",
+    {
+      MaZiqc: () => [null, null, []],
+    },
+    {
+      onFetch: (_rpc, _args, ctx) => {
+        ctx.window.WIZ_global_data.S06Grb = "999999999999999999999";
+      },
+    },
+  );
   await assert.rejects(() => switchGem("list", acct), /Unsupported Gemini response/);
 });
 
@@ -256,10 +302,17 @@ test("gemini preserves file-only candidate with null text slot, resolves branch 
   assert.equal(asst[0].fileMeta[0].name, "null_text_img.png");
   assert.equal(new Set(asst.map(m => m.id)).size, 4);
 
-  const w3Drift = makeGeminiEnv(acct, "u@example.com", {
-    MaZiqc: () => [null, null, []],
-  }, {
-    onFetch: (_rpc, _args, ctx) => { ctx.window.WIZ_global_data.W3Yyqf = "888888888888888888888"; },
-  });
+  const w3Drift = makeGeminiEnv(
+    acct,
+    "u@example.com",
+    {
+      MaZiqc: () => [null, null, []],
+    },
+    {
+      onFetch: (_rpc, _args, ctx) => {
+        ctx.window.WIZ_global_data.W3Yyqf = "888888888888888888888";
+      },
+    },
+  );
   await assert.rejects(() => w3Drift("list", acct), /Unsupported Gemini response/);
 });

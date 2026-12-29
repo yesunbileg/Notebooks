@@ -6,13 +6,20 @@ async function claude_duet(operation, expected, id) {
     if (!ok) throw Error(msg);
   };
   const CHUNK = 4 * 1024 * 1024;
+  const FETCH_TIMEOUT_MS = 30000;
+  const timeoutOpt = () =>
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+      : {};
   const UUID_RE = /^[a-f0-9-]{36}$/;
-  const encode = blob => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = reject;
-    reader.onload = () => resolve(reader.result.split(",")[1]);
-    reader.readAsDataURL(blob);
-  });
+  const transfers = (window.__notebooksTransfers ??= Object.create(null));
+  const encode = blob =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = reject;
+      reader.onload = () => resolve(reader.result.split(",")[1]);
+      reader.readAsDataURL(blob);
+    });
   const parseRetryAfter = header => {
     if (!header) return 0;
     const secs = Number(header);
@@ -30,7 +37,8 @@ async function claude_duet(operation, expected, id) {
   };
 
   if (operation === "file-chunk") {
-    const pending = window.__notebooksTransfer;
+    const tkey = "claude_duet:" + id.transfer;
+    const pending = transfers[tkey];
     assert(
       pending &&
         pending.token === id.transfer &&
@@ -39,7 +47,7 @@ async function claude_duet(operation, expected, id) {
         Number.isSafeInteger(id.offset) &&
         id.offset >= 0 &&
         id.offset % CHUNK === 0 &&
-        id.offset < pending.blob.size
+        id.offset < pending.blob.size,
     );
     const end = Math.min(id.offset + CHUNK, pending.blob.size);
     const result = {
@@ -48,12 +56,19 @@ async function claude_duet(operation, expected, id) {
       offset: id.offset,
       data: await encode(pending.blob.slice(id.offset, end)),
     };
-    if (end === pending.blob.size) delete window.__notebooksTransfer;
+    if (end === pending.blob.size) delete transfers[tkey];
     return result;
   }
 
-  const urls = performance.getEntriesByType("resource")
-    .map(e => { try { return new URL(e.name); } catch { return null; } })
+  const urls = performance
+    .getEntriesByType("resource")
+    .map(e => {
+      try {
+        return new URL(e.name);
+      } catch {
+        return null;
+      }
+    })
     .filter(u => u && u.origin === location.origin);
   const boot = urls.findLast(u => /^\/edge-api\/bootstrap\/[a-f0-9-]+\/app_start$/.test(u.pathname));
   assert(boot, "Missing Claude bootstrap route");
@@ -61,7 +76,7 @@ async function claude_duet(operation, expected, id) {
   assert(UUID_RE.test(org));
 
   const get = async (url, allowStatuses = []) => {
-    const r = await fetch(url, { cache: "no-store", redirect: "error" });
+    const r = await fetch(url, { cache: "no-store", redirect: "error", ...timeoutOpt() });
     if (allowStatuses.includes(r.status)) return { __status: r.status };
     if (!r.ok) {
       const e = httpError(r.status, r.headers.get("retry-after"));
@@ -77,7 +92,7 @@ async function claude_duet(operation, expected, id) {
     boot.pathname.split("/")[3] === org &&
       account?.uuid &&
       Array.isArray(account.memberships) &&
-      account.memberships.some(m => m.organization?.uuid === org)
+      account.memberships.some(m => m.organization?.uuid === org),
   );
   const key = account.uuid + "/" + org;
   if (operation === "identify") return key;
@@ -96,7 +111,7 @@ async function claude_duet(operation, expected, id) {
     const url = image
       ? "/api/organizations/" + org + "/files/" + image + "/contents"
       : sandbox(cid) + "download-file?path=" + encodeURIComponent(path);
-    const r = await fetch(url, { redirect: "error", cache: "no-store" });
+    const r = await fetch(url, { redirect: "error", cache: "no-store", ...timeoutOpt() });
     if (r.status !== 200) throw httpError(r.status, r.headers.get("retry-after"));
     const blob = await r.blob();
     assert(blob.size === size && (await get(boot)).account.uuid === account.uuid);
@@ -105,7 +120,7 @@ async function claude_duet(operation, expected, id) {
     const meta = { op: "file", version: 1, service: "claude_duet", account: key, id: cid, mid, name, size, at, sha };
     if (blob.size > CHUNK) {
       const token = crypto.randomUUID();
-      window.__notebooksTransfer = { token, blob, meta };
+      transfers["claude_duet:" + token] = { token, blob, meta };
       return { ...meta, chunked: true, transfer: token };
     }
     return { ...meta, data: await encode(blob) };
@@ -121,7 +136,7 @@ async function claude_duet(operation, expected, id) {
         (profile.cowork_global_instructions === null ||
           profile.cowork_global_instructions === undefined ||
           typeof profile.cowork_global_instructions === "string") &&
-        typeof snapshot.memory === "string"
+        typeof snapshot.memory === "string",
     );
     let instructions = profile.conversation_preferences ?? "";
     if (typeof profile.cowork_global_instructions === "string" && profile.cowork_global_instructions.trim()) {
@@ -142,7 +157,15 @@ async function claude_duet(operation, expected, id) {
 
   if (operation === "list") {
     // Verified live: /api/organizations/{org}/chat_conversations_v2?platform=DUET returns {data, has_more, next_cursor}.
-    const ids = new Set();
+    const ids = new Map();
+    function remember(cid, updated, title) {
+      const revision = typeof updated === "string" || Number.isFinite(updated) ? String(updated) : "";
+      const prior = ids.get(cid);
+      // Conflicting list snapshots require an authoritative detail read.
+      ids.set(cid, revision && (!prior || prior.revision === revision)
+        ? { id: cid, title: typeof title === "string" ? title : "", revision }
+        : cid);
+    }
     for (const archived of [false, true]) {
       const u = new URL("/api/organizations/" + org + "/chat_conversations_v2", location.origin);
       u.searchParams.set("platform", "DUET");
@@ -166,7 +189,7 @@ async function claude_duet(operation, expected, id) {
           assert(typeof c.uuid === "string" && UUID_RE.test(c.uuid) && !seen.has(c.uuid));
           seen.add(c.uuid);
           if (c.platform === "DUET" || c.platform === "CLAUDE_DUET") {
-            ids.add(c.uuid);
+            remember(c.uuid, c.updated_at, c.name);
           }
         }
         if (!page.has_more) {
@@ -184,13 +207,16 @@ async function claude_duet(operation, expected, id) {
       assert(done, "Claude Duet pagination limit exceeded");
     }
     assert((await get(boot)).account.uuid === account.uuid);
-    return [...ids];
+    return [...ids.values()];
   }
 
   assert(operation === "read" && UUID_RE.test(id));
   const j = await get(
-    "/api/organizations/" + org + "/chat_conversations/" + id +
-      "?tree=True&rendering_mode=messages&render_all_tools=true&include_inline_comparison=true&renders_source_card=true&consistency=strong&return_dangling_human_message=true"
+    "/api/organizations/" +
+      org +
+      "/chat_conversations/" +
+      id +
+      "?tree=True&rendering_mode=messages&render_all_tools=true&include_inline_comparison=true&renders_source_card=true&consistency=strong&return_dangling_human_message=true",
   );
   assert(j.uuid === id && Array.isArray(j.chat_messages) && typeof j.name === "string");
   const messages = [];
@@ -201,7 +227,7 @@ async function claude_duet(operation, expected, id) {
         ["human", "assistant"].includes(m.sender) &&
         Array.isArray(m.content) &&
         Array.isArray(m.files) &&
-        Array.isArray(m.attachments)
+        Array.isArray(m.attachments),
     );
     const lines = [];
     for (const block of m.content) {
@@ -222,8 +248,10 @@ async function claude_duet(operation, expected, id) {
     for (const f of m.files) {
       assert(f.success === true && f.file_name && Number.isFinite(Date.parse(f.created_at)));
       const ref = { cid: id, mid: m.uuid, name: f.file_name, size: f.size_bytes, at: Date.parse(f.created_at) };
-      if (f.file_kind === "image") {
-        assert(f.original_asset.url === "/api/organizations/" + org + "/files/" + f.file_uuid + "/contents");
+      if (f.file_kind === "document" && f.path?.startsWith("/mnt/user-data/uploads/")) {
+        ref.path = f.path;
+      } else if (f.file_kind === "image" || f.file_kind === "document") {
+        assert(f.original_asset?.url === "/api/organizations/" + org + "/files/" + f.file_uuid + "/contents");
         ref.image = f.file_uuid;
       } else {
         assert(f.file_kind === "blob" && f.path?.startsWith("/mnt/user-data/uploads/"));
@@ -238,7 +266,9 @@ async function claude_duet(operation, expected, id) {
       Number.isFinite(at) &&
         typeof m.uuid === "string" &&
         m.uuid.length > 0 &&
-        (m.parent_message_uuid === null || m.parent_message_uuid === undefined || typeof m.parent_message_uuid === "string")
+        (m.parent_message_uuid === null ||
+          m.parent_message_uuid === undefined ||
+          typeof m.parent_message_uuid === "string"),
     );
     messages.push({
       hasFile: m.files.length > 0,
@@ -251,13 +281,17 @@ async function claude_duet(operation, expected, id) {
   }
   const result = await get(sandbox(id) + "list-files");
   assert(result.success === true && Array.isArray(result.files_metadata));
+  const msgIds = new Set(messages.map(m => m.id));
+  const assistantRaw = j.chat_messages
+    .filter(m => m.sender === "assistant")
+    .map(m => ({ uuid: m.uuid, raw: JSON.stringify(m.content) }));
   for (const f of result.files_metadata) {
     if (f.path.startsWith("/mnt/user-data/uploads/")) continue;
     assert(f.path.startsWith("/mnt/user-data/outputs/") && Number.isFinite(Date.parse(f.created_at)));
-    const matches = j.chat_messages.filter(m => m.sender === "assistant" && JSON.stringify(m.content).includes(f.path));
+    const matches = assistantRaw.filter(m => m.raw.includes(f.path));
     refs.push({
       cid: id,
-      mid: matches.length === 1 && messages.some(m => m.id === matches[0].uuid) ? matches[0].uuid : "",
+      mid: matches.length === 1 && msgIds.has(matches[0].uuid) ? matches[0].uuid : "",
       name: f.path.split("/").pop(),
       size: f.size,
       at: Date.parse(f.created_at),

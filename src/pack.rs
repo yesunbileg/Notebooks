@@ -4,7 +4,8 @@ use crate::{
     model::{Result, sha256_hex},
     store::{Store, private_dir},
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub const MAX_SOURCES: usize = 50;
 pub const RESERVED_SLOTS: usize = 2;
@@ -24,6 +25,18 @@ pub fn run(store: &Store) -> Result<usize> {
     let mut ids = Vec::new();
     let mut manifest = Vec::new();
     let (mut n, mut w, mut total_units, mut total_words) = (0usize, 0usize, 0usize, 0usize);
+    // A pack that already has a Google Doc never changes; only the other parts are repacked.
+    let mut frozen = HashSet::new();
+    for entry in published(store, &out)? {
+        let sha = entry["sha256"].as_str().ok_or("invalid manifest entry")?;
+        fs_check(&out.join(format!("{sha}.txt")), sha)?;
+        for id in entry["parts"].as_array().ok_or("invalid manifest entry")? {
+            frozen.insert(id.as_str().ok_or("invalid part identity")?.to_owned());
+        }
+        total_units += entry["utf16"].as_u64().ok_or("invalid manifest entry")? as usize;
+        total_words += entry["words"].as_u64().ok_or("invalid manifest entry")? as usize;
+        manifest.push(entry);
+    }
     let mut emit = |body: &str, parts: &[String]| -> Result<()> {
         let sha = sha256_hex(body.as_bytes());
         let path = out.join(format!("{sha}.txt"));
@@ -46,14 +59,17 @@ pub fn run(store: &Store) -> Result<usize> {
         if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || !hash.starts_with(&id) {
             return Err("invalid part identity".into());
         }
-        let text = fs_check(&dir.join("outbox").join(format!("{id}.md")), &hash)?;
+        if frozen.contains(&id) {
+            continue;
+        }
+        let text = clean(&fs_check(
+            &dir.join("outbox").join(format!("{id}.md")),
+            &hash,
+        )?);
         let u = text.encode_utf16().count();
         let words = text.split_whitespace().count();
         if u > UNITS || words > WORDS {
             return Err("oversize part".into());
-        }
-        if text.chars().any(|c| matches!(c, '\u{0000}'..='\u{0008}' | '\u{000b}'..='\u{001f}' | '\u{e000}'..='\u{f8ff}')) {
-            return Err("unsupported control or binary character in part".into());
         }
         let sep = if ids.is_empty() { 0 } else { 2 };
         if !ids.is_empty() && (n + sep + u > UNITS || w + words > WORDS) {
@@ -76,9 +92,7 @@ pub fn run(store: &Store) -> Result<usize> {
         emit(&doc, &ids)?;
     }
     let count = manifest.len();
-    if count > USABLE_SOURCE_LIMIT {
-        return Err("consolidation required before reserving memory and merge slots".into());
-    }
+    // Notebook capacity applies at publication time, never to the local archive.
     write_atomic(
         &out.join("manifest.json"),
         &serde_json::to_vec_pretty(&json!({
@@ -93,6 +107,51 @@ pub fn run(store: &Store) -> Result<usize> {
         }))?,
     )?;
     Ok(count)
+}
+
+/// Published source text rejects control characters. The archive keeps the original.
+fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // ANSI terminal sequence, for example "ESC [ 31 m".
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                while chars.next_if(|c| matches!(c, ' '..='?')).is_some() {}
+                chars.next_if(|c| matches!(c, '@'..='~'));
+            }
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            '\t' | '\n' => out.push(c),
+            '\u{0}'..='\u{1f}' | '\u{e000}'..='\u{f8ff}' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Entries of the current manifest that are bound to a Google Doc.
+fn published(store: &Store, out: &std::path::Path) -> Result<Vec<Value>> {
+    let path = out.join("manifest.json");
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let manifest: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut query = store
+        .db
+        .prepare("SELECT EXISTS(SELECT 1 FROM google_doc WHERE sha=?)")?;
+    let mut kept = Vec::new();
+    for entry in manifest["documents"].as_array().ok_or("invalid manifest")? {
+        let sha = entry["sha256"].as_str().ok_or("invalid manifest entry")?;
+        if query.query_row([sha], |r| r.get::<_, bool>(0))? {
+            kept.push(entry.clone());
+        }
+    }
+    Ok(kept)
 }
 
 fn fs_check(path: &std::path::Path, hash: &str) -> Result<String> {
@@ -147,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_control_chars_and_enforces_48_usable_limit() {
+    fn cleans_control_chars_and_allows_local_overflow() {
         let root = std::env::temp_dir().join(format!("nb-pack-limits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut s = Store::setup(&root).unwrap();
@@ -162,12 +221,22 @@ mod tests {
                 at_ms: 1000,
                 model: None,
                 effort: None,
-                text: "ok\u{0000}nul".into(),
+                text: "ok\u{0000}nul\r\n\u{1b}[31mred\u{1b}[0m".into(),
             }],
         };
         s.save(&bad).unwrap();
         assert_eq!(crate::build::run(&mut s).unwrap(), 1);
-        assert!(run(&s).is_err());
+        assert_eq!(run(&s).unwrap(), 1);
+        let pack = std::fs::read_dir(root.join(".data/packs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "txt"))
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(pack)
+                .unwrap()
+                .contains("oknul\nred\n")
+        );
         std::fs::remove_dir_all(&root).unwrap();
 
         let root2 = std::env::temp_dir().join(format!("nb-pack-49-{}", std::process::id()));
@@ -192,7 +261,53 @@ mod tests {
             s2.save(&conv).unwrap();
         }
         assert_eq!(crate::build::run(&mut s2).unwrap(), 49);
-        assert!(run(&s2).is_err());
+        assert_eq!(run(&s2).unwrap(), 49);
         std::fs::remove_dir_all(&root2).unwrap();
+    }
+
+    #[test]
+    fn published_pack_survives_later_messages() {
+        let root = std::env::temp_dir().join(format!("nb-pack-frozen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut s = Store::setup(&root).unwrap();
+        let message = |id: &str, at_ms| Message {
+            id: id.into(),
+            role: Role::User,
+            at_ms,
+            model: None,
+            effort: None,
+            text: id.into(),
+        };
+        let mut conv = Conversation {
+            service: "claude",
+            account: "a".into(),
+            id: "c1".into(),
+            title: "t".into(),
+            messages: vec![message("first", 1000)],
+        };
+        let shas = || -> Vec<String> {
+            let bytes = std::fs::read(root.join(".data/packs/manifest.json")).unwrap();
+            let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+            let docs = manifest["documents"].as_array().unwrap();
+            docs.iter()
+                .map(|d| d["sha256"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        s.save(&conv).unwrap();
+        crate::build::run(&mut s).unwrap();
+        run(&s).unwrap();
+        let old = shas();
+        s.db.execute(
+            "INSERT INTO google_doc(sha, document_id) VALUES(?, 'doc-1')",
+            [&old[0]],
+        )
+        .unwrap();
+        conv.messages.push(message("second", 2000));
+        s.save(&conv).unwrap();
+        crate::build::run(&mut s).unwrap();
+        assert_eq!(run(&s).unwrap(), 2);
+        assert_eq!(shas()[0], old[0]);
+        assert_eq!(run(&s).unwrap(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

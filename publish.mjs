@@ -14,7 +14,8 @@ const os = await import("node:os");
 const crypto = await import("node:crypto");
 const { spawnSync } = await import("node:child_process");
 
-const dir = state.repoDir || process.env.NOTEBOOKS_REPO || "/mnt/work/Code/Notebooks";
+const dir = state.repoDir || process.env.NOTEBOOKS_REPO;
+if (!dir) throw Error("Set state.repoDir or NOTEBOOKS_REPO to the checkout path");
 const root = state.archiveRoot || process.env.NOTEBOOKS_HOME || path.join(os.homedir(), "Memory");
 const account = state.googleAccount;
 let notebookId = state.notebookId;
@@ -31,9 +32,14 @@ const host = (op, extra = {}) => {
     maxBuffer: 16 * 1024 * 1024,
     env: { ...process.env, NOTEBOOKS_HOME: root },
   });
-  if (r.status !== 0 || r.stdout.length < 4) throw Error("Native host failure");
+  if (r.status !== 0 || r.stdout.length < 4 || r.stdout.readUInt32LE() !== r.stdout.length - 4) {
+    const err = r.stderr ? r.stderr.toString("utf8").trim().slice(0, 300) : "";
+    throw Error("Native host failure (op=" + op + ", status=" + String(r.status) + (err ? ", stderr=" + err : "") + ")");
+  }
   return JSON.parse(r.stdout.subarray(4).toString());
 };
+
+const baseScriptState = { repoDir: dir, archiveRoot: root, googleAccount: account };
 
 const manifestPath = path.join(root, ".data", "packs", "manifest.json");
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
@@ -42,8 +48,20 @@ const docsCode = fs.readFileSync(path.join(dir, "docs.mjs"), "utf8");
 const nblmCode = fs.readFileSync(path.join(dir, "notebooklm.mjs"), "utf8");
 const runScript = async (code, scriptState) => {
   let captured = null;
-  const fakeConsole = { log: s => { if (typeof s === "string") { try { captured = JSON.parse(s); } catch {} } else if (s && typeof s === "object") captured = s; } };
-  await new Function("context", "state", "console", "return (async () => {" + code + "})();")(context, scriptState, fakeConsole);
+  const fakeConsole = {
+    log: s => {
+      if (typeof s === "string") {
+        try {
+          captured = JSON.parse(s);
+        } catch {}
+      } else if (s && typeof s === "object") captured = s;
+    },
+  };
+  await new Function("context", "state", "console", "return (async () => {" + code + "})();")(
+    context,
+    scriptState,
+    fakeConsole,
+  );
   return captured;
 };
 
@@ -98,13 +116,35 @@ if (state.followRollover === true) {
 }
 
 // 3. Verify destination NotebookLM identity before any create/upload/attach mutation.
-let nb = await runScript(nblmCode, { ...state, nblmOp: "get", notebookId, googleAccount: account, archiveRoot: root });
+// Reuse one NotebookLM page across RPC calls for the same notebook instead of reloading per pack.
+let nblmPage = await context.newPage();
+let nblmPageReady = false;
+const runNblm = async opts => {
+  const res = await runScript(nblmCode, {
+    ...baseScriptState,
+    ...opts,
+    page: nblmPage,
+    reuseReady: nblmPageReady && opts.notebookId === notebookId,
+  });
+  nblmPageReady = true;
+  return res;
+};
+try {
+let nb = await runNblm({ nblmOp: "get", notebookId });
 if (nb?.account !== account || nb?.id !== notebookId) {
   throw Error("NotebookLM destination identity mismatch for " + notebookId);
 }
 const allSourceIds = new Set((nb?.sources || []).map(s => s.id).filter(Boolean));
 const sourceByDocId = new Map((nb?.sources || []).filter(s => s.docId).map(s => [s.docId, s]));
-const summary = { uploaded: [], skippedDocs: [], attached: [], skippedSources: [], compacted: null, rollover: null, memory: null };
+const summary = {
+  uploaded: [],
+  skippedDocs: [],
+  attached: [],
+  skippedSources: [],
+  compacted: null,
+  rollover: null,
+  memory: null,
+};
 
 for (const [idx, entry] of (manifest.documents || []).entries()) {
   const sha = entry.sha256;
@@ -121,10 +161,15 @@ for (const [idx, entry] of (manifest.documents || []).entries()) {
 
   if (!docId) docId = await createEmptyDoc();
   const plan = host("google-plan", { sha256: sha, document_id: docId });
-  if (plan.ok !== true) throw Error("Archive not ready or google-plan rejected for " + sha);
+  if (plan.ok !== true) throw Error("Archive not ready or google-plan rejected for " + sha + " (docId=" + docId + ")");
 
   if (!plan.verified) {
-    await runScript(docsCode, { ...state, documentId: docId, packHash: sha, googleAccount: account, archiveRoot: root });
+    await runScript(docsCode, {
+      ...baseScriptState,
+      documentId: docId,
+      packHash: sha,
+      plan,
+    });
     summary.uploaded.push({ sha, docId });
   } else {
     summary.skippedDocs.push({ sha, docId });
@@ -142,14 +187,25 @@ for (const [idx, entry] of (manifest.documents || []).entries()) {
   }
   // Crash recovery: reconcile against NB Consolidated sources before re-uploading.
   if (srcReceipt?.verified && !allSourceIds.has(srcReceipt.source_id)) {
-    const consolidated = (nb?.sources || []).filter(s => /^NB Consolidated \(\d+ sources, \d{4}-\d{2}-\d{2}\)$/.test(s.title));
+    const consolidated = (nb?.sources || []).filter(s =>
+      /^NB Consolidated \(\d+ sources, \d{4}-\d{2}-\d{2}\)$/.test(s.title),
+    );
     let recovered = null;
     for (const c of consolidated) {
-      const match = await runScript(nblmCode, { ...state, nblmOp: "contains-pack", notebookId, sourceId: c.id, text: packText, googleAccount: account, archiveRoot: root });
-      if (match?.found) { recovered = c.id; break; }
+      const match = await runNblm({
+        nblmOp: "contains-pack",
+        notebookId,
+        sourceId: c.id,
+        text: packText,
+      });
+      if (match?.found) {
+        recovered = c.id;
+        break;
+      }
     }
     if (recovered) {
-      if (host("google-source-verified", { sha256: sha, notebook_id: notebookId, source_id: recovered }).ok !== true) throw Error("Failed persisting reconciled source receipt");
+      if (host("google-source-verified", { sha256: sha, notebook_id: notebookId, source_id: recovered }).ok !== true)
+        throw Error("Failed persisting reconciled source receipt");
       srcReceipt.source_id = recovered;
       receipts.sources[srcReceiptKey] = { sha256: sha, notebook_id: notebookId, source_id: recovered, verified: true };
       summary.skippedSources.push({ sha, docId, sourceId: recovered, reconciled: true });
@@ -158,47 +214,86 @@ for (const [idx, entry] of (manifest.documents || []).entries()) {
   }
   const existingSrc = sourceByDocId.get(docId) || null;
   if (existingSrc) {
-    const check = await runScript(nblmCode, { ...state, nblmOp: "verify-source", notebookId, sourceId: existingSrc.id, text: packText, googleAccount: account, archiveRoot: root });
+    const check = await runNblm({
+      nblmOp: "verify-source",
+      notebookId,
+      sourceId: existingSrc.id,
+      text: packText,
+    });
     if (check?.ok) {
-      if (host("google-source-verified", { sha256: sha, notebook_id: notebookId, source_id: existingSrc.id }).ok !== true) throw Error("Failed persisting existing source receipt");
-      receipts.sources[srcReceiptKey] = { sha256: sha, notebook_id: notebookId, source_id: existingSrc.id, verified: true };
+      if (
+        host("google-source-verified", { sha256: sha, notebook_id: notebookId, source_id: existingSrc.id }).ok !== true
+      )
+        throw Error("Failed persisting existing source receipt");
+      receipts.sources[srcReceiptKey] = {
+        sha256: sha,
+        notebook_id: notebookId,
+        source_id: existingSrc.id,
+        verified: true,
+      };
       summary.skippedSources.push({ sha, docId, sourceId: existingSrc.id });
       continue;
     }
   }
   if ((nb?.usableSlots ?? 0) <= 0) {
-    const ownedSourceIds = Object.values(receipts.sources || {})
-      .filter(s => s.notebook_id === notebookId && s.verified)
-      .map(s => s.source_id);
-    const comp = await runScript(nblmCode, { ...state, nblmOp: "compact", notebookId, ownedSourceIds, googleAccount: account, archiveRoot: root });
-    summary.compacted = comp;
-    if (comp?.compacted && comp.newSourceId && Array.isArray(comp.removedSourceIds)) {
-      if (host("google-source-compacted", { notebook_id: notebookId, old_source_ids: comp.removedSourceIds, new_source_id: comp.newSourceId }).ok !== true) throw Error("Failed persisting compaction receipt");
-      for (const s of Object.values(receipts.sources || {})) {
-        if (s.notebook_id === notebookId && comp.removedSourceIds.includes(s.source_id)) s.source_id = comp.newSourceId;
+    if ((nb?.sourceCount ?? 0) < 50) {
+      const ownedSourceIds = Object.values(receipts.sources || {})
+        .filter(s => s.notebook_id === notebookId && s.verified)
+        .map(s => s.source_id);
+      const comp = await runNblm({
+        nblmOp: "compact",
+        notebookId,
+        ownedSourceIds,
+      });
+      summary.compacted = comp;
+      if (comp?.compacted && comp.newSourceId && Array.isArray(comp.removedSourceIds)) {
+        if (
+          host("google-source-compacted", {
+            notebook_id: notebookId,
+            old_source_ids: comp.removedSourceIds,
+            new_source_id: comp.newSourceId,
+          }).ok !== true
+        )
+          throw Error("Failed persisting compaction receipt");
+        for (const s of Object.values(receipts.sources || {})) {
+          if (s.notebook_id === notebookId && comp.removedSourceIds.includes(s.source_id))
+            s.source_id = comp.newSourceId;
+        }
+        for (const rid of comp.removedSourceIds) allSourceIds.delete(rid);
+        allSourceIds.add(comp.newSourceId);
       }
-      for (const rid of comp.removedSourceIds) allSourceIds.delete(rid);
-      allSourceIds.add(comp.newSourceId);
+      nb = await runNblm({ nblmOp: "get", notebookId });
     }
-    nb = await runScript(nblmCode, { ...state, nblmOp: "get", notebookId, googleAccount: account, archiveRoot: root });
     if ((nb?.usableSlots ?? 0) <= 0) {
       if (state.allowRollover === true) {
-        const ro = await runScript(nblmCode, { ...state, nblmOp: "summ-rollover", notebookId, googleAccount: account, archiveRoot: root });
+        const ro = await runNblm({
+          nblmOp: "summ-rollover",
+          rolloverSummaries: state.rolloverSummaries,
+          notebookId,
+          includeMemory: false,
+        });
         if (!ro?.ok || !ro?.coverageComplete || !ro?.newNotebookId) {
           console.log(JSON.stringify({ ok: false, needsRollover: true, notebookId, rollover: ro }, null, 2));
-          throw Error("Summ rollover incomplete");
+          throw Error("Summ rollover incomplete" + (ro?.reason ? ": " + ro.reason : ""));
         }
-        if (host("google-rollover-verified", {
-          old_notebook_id: notebookId, new_notebook_id: ro.newNotebookId,
-          old_title: ro.oldTitle, coverage_sha: ro.coverageSha,
-          source_count: ro.sourceCount, parts: ro.parts,
-        }).ok !== true) throw Error("Failed persisting rollover receipt");
+        if (
+          host("google-rollover-verified", {
+            old_notebook_id: notebookId,
+            new_notebook_id: ro.newNotebookId,
+            old_title: ro.oldTitle,
+            coverage_sha: ro.coverageSha,
+            source_count: ro.sourceCount,
+            parts: ro.parts,
+          }).ok !== true
+        )
+          throw Error("Failed persisting rollover receipt");
         for (const s of Object.values(receipts.sources || {})) {
           if (s.notebook_id === notebookId && s.verified) coveredInPriorRollover.add(s.sha256);
         }
         summary.rollover = ro;
         notebookId = ro.newNotebookId;
-        nb = await runScript(nblmCode, { ...state, nblmOp: "get", notebookId, googleAccount: account, archiveRoot: root });
+        nblmPageReady = false;
+        nb = await runNblm({ nblmOp: "get", notebookId });
         allSourceIds.clear();
         sourceByDocId.clear();
         for (const s of nb?.sources || []) {
@@ -206,22 +301,61 @@ for (const [idx, entry] of (manifest.documents || []).entries()) {
           if (s.docId) sourceByDocId.set(s.docId, s);
         }
       } else {
-        console.log(JSON.stringify({ ok: false, needsRollover: true, notebookId, sourceCount: nb?.sourceCount, usableSlots: nb?.usableSlots, reason: "No usable slots left after strict-ownership compaction" }, null, 2));
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              needsRollover: true,
+              notebookId,
+              sourceCount: nb?.sourceCount,
+              usableSlots: nb?.usableSlots,
+              reason: "No usable slots left after strict-ownership compaction",
+            },
+            null,
+            2,
+          ),
+        );
         return;
       }
     }
   }
-  const added = await runScript(nblmCode, { ...state, nblmOp: "add-doc", notebookId, docId, title: docTitle, text: packText, googleAccount: account, archiveRoot: root });
-  if (!added?.verified || !added?.sourceId || added?.account !== account) throw Error("NotebookLM add-doc full verification failed for " + sha);
-  if (host("google-source-verified", { sha256: sha, notebook_id: notebookId, source_id: added.sourceId }).ok !== true) throw Error("Failed persisting added source receipt");
-  receipts.sources[notebookId + ":" + sha] = { sha256: sha, notebook_id: notebookId, source_id: added.sourceId, verified: true };
+  const added = await runNblm({
+    nblmOp: "add-doc",
+    notebookId,
+    docId,
+    title: docTitle,
+    text: packText,
+  });
+  if (!added?.verified || !added?.sourceId || added?.account !== account)
+    throw Error("NotebookLM add-doc full verification failed for " + sha);
+  if (host("google-source-verified", { sha256: sha, notebook_id: notebookId, source_id: added.sourceId }).ok !== true)
+    throw Error("Failed persisting added source receipt");
+  receipts.sources[notebookId + ":" + sha] = {
+    sha256: sha,
+    notebook_id: notebookId,
+    source_id: added.sourceId,
+    verified: true,
+  };
   sourceByDocId.set(docId, { id: added.sourceId, docId });
   allSourceIds.add(added.sourceId);
-  if (nb) nb.usableSlots = Math.max(0, (nb.usableSlots ?? 1) - 1);
-  summary.attached.push({ sha, docId, sourceId: added.sourceId, title: docTitle, alreadyExisted: !!added.alreadyExisted });
+  nb.sourceCount = allSourceIds.size;
+  nb.usableSlots = Math.max(0, (nb.usableSlots ?? 1) - 1);
+  summary.attached.push({
+    sha,
+    docId,
+    sourceId: added.sourceId,
+    title: docTitle,
+    alreadyExisted: !!added.alreadyExisted,
+  });
 }
 
 if (state.skipMemory !== true) {
-  summary.memory = await runScript(nblmCode, { ...state, nblmOp: "sync-memory", notebookId, googleAccount: account, archiveRoot: root });
+  summary.memory = await runNblm({
+    nblmOp: "sync-memory",
+    notebookId,
+  });
 }
 console.log(JSON.stringify({ ok: true, notebookId, ...summary }, null, 2));
+} finally {
+  if (nblmPage && !nblmPage.isClosed?.()) await nblmPage.close();
+}

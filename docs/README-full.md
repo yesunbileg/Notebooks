@@ -50,8 +50,9 @@ unpacked. Register org.yesko.notebooks.json in
 org.yesko.notebooks, type stdio, absolute release executable path, and allowed
 origin chrome-extension://oejidfnaopibkcalmohifcjeidgfangk/. Keep the manifest
 key stable. The real popup still needs live UI qualification.
-The popup discovers seven web service adapters: Claude, Claude Duet, ChatGPT,
-ChatGPT Dots, ChatGPT Codex Web, Gemini and AI Studio. Availability depends
+Default discovery includes Claude, Claude Duet, ChatGPT, ChatGPT Codex Web,
+Gemini and AI Studio. The experimental ChatGPT Dots adapter requires
+`includeExperimental: true` in discovery options. Availability depends
 on the live account and verified capabilities.
 All open tabs in this Brave profile are discovered, including native containers.
 Requests execute in each selected tab's MAIN world, never in a shared/default cookie jar.
@@ -61,6 +62,10 @@ do not create multiple imports. A changed or unavailable
 tab cannot be used to import another account. All syncs accounts in parallel (1–16, default 4);
 an unknown response stops only the affected account, and Resume continues its pending work.
 Closed containers/accounts are not discovered until an authenticated supported tab is open.
+All reuses acknowledged chats when the provider reports the same update
+revision and title. Unversioned chats are fetched again. An unreadable chat
+remains pending while the extension processes the rest of that account.
+Resume retries pending chats. If memory failed separately, use Memory to retry.
 Separate browser profiles require their own installed extension and manual sync.
 The Memory button syncs supported memory without chat import. Claude/Duet
 shared memory is deduplicated; ChatGPT Memory and Custom Instructions and
@@ -93,7 +98,9 @@ Use state.repoDir or NOTEBOOKS_REPO for a different checkout path.
 The popup and manual.mjs both prepare packs after a complete import. For
 local CLI sync run notebooks build followed by notebooks pack to assemble
 hash-checked local text in ~/Memory/.data/packs. Only manifest.json lists
-current packs. Memory has a separate .data/memory-manifest.json.
+current packs. Local preparation can exceed 48 packs. The 48-source limit
+applies to each destination notebook, with two slots reserved for memory and
+compaction. Memory has a separate .data/memory-manifest.json.
 Test with cargo test --release --locked, cargo clippy --all-targets --locked
 -- -D warnings, cargo build --release --locked, and node --test tests/*.mjs. The JavaScript integration tests exercise chunked/ranged files and 13 distinct
 accounts, duplicate tabs, signed-out tabs, account switches, identical native
@@ -116,3 +123,17 @@ zero-duplicate production replay have not yet been completed. A publication plan
 any imported messages, file links, or chat checkpoints remain pending.
 
 [Back to project overview](../README.md)
+
+
+### Rollover capacity
+
+Set `state.repoDir` or `NOTEBOOKS_REPO` to the checkout root for Playwriter.
+Rollover keeps the original notebook. Run `notebooklm.mjs` with
+`state.nblmOp = "summ-rollover"` and `state.dryRun = true` to inspect
+the source ledger before publication. By default, it copies complete source
+text. If there is insufficient space for the next pack, supply
+`state.rolloverSummaries` as an object mapping source SHA-256 digests from
+the ledger to reviewed summary text. Unmatched sources retain their full
+text. Review the dry run again before enabling `state.allowRollover` in
+`publish.mjs`. Summaries are supplied by the operator. The tool checks
+source hashes and upload fidelity but cannot verify the summaries' accuracy.

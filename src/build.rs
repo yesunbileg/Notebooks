@@ -40,25 +40,28 @@ pub fn run(store: &mut Store) -> Result<usize> {
             |r| r.get(0),
         )?;
         let (started, last): (i64, i64) = tx.query_row(
-            "SELECT min(at_ms), max(at_ms) FROM message WHERE conversation_id = ?1",
-            [key],
+            "SELECT coalesce(min(nullif(at_ms, ?2)), ?2), max(at_ms) FROM message WHERE conversation_id = ?1",
+            params![key, i64::MIN],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut links = std::collections::BTreeMap::<String, String>::new();
+        let mut link_keys = std::collections::BTreeMap::<String, Vec<(String, String)>>::new();
+        let mut header_links = Vec::<(String, String)>::new();
         let mut listing = String::new();
         {
-            let mut q=tx.prepare("SELECT mid,name,file_id FROM file_link WHERE cid=? AND part IS NULL ORDER BY mid,name,file_id")?;
+            let mut q = tx.prepare("SELECT mid,name,file_id FROM file_link WHERE cid=? AND part IS NULL ORDER BY mid,name,file_id")?;
             let mut rows = q.query([key])?;
             while let Some(row) = rows.next()? {
                 let mid: String = row.get(0)?;
-                let line = format!(
-                    "File: {} | ID: {}",
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?
-                );
+                let name: String = row.get(1)?;
+                let file_id: String = row.get(2)?;
+                let line = format!("File: {name} | ID: {file_id}");
                 writeln!(listing, "{line}")?;
-                if !mid.is_empty() {
-                    write!(links.entry(mid).or_default(), "\n{line}")?;
+                if mid.is_empty() {
+                    header_links.push((file_id, name));
+                } else {
+                    write!(links.entry(mid.clone()).or_default(), "\n{line}")?;
+                    link_keys.entry(mid).or_default().push((file_id, name));
                 }
             }
         }
@@ -72,8 +75,8 @@ pub fn run(store: &mut Store) -> Result<usize> {
             };
             // Unknown values stay empty: nothing is guessed.
             format!(
-                "{RULE}\nCONVERSATION: {title}{suffix}\nConversation ID: {native_id}\nProvider:\n\
-             Service: {service}\nGmail:\nAccount ID: {account}\nStarted: {}\nLast message: {}\n\
+                "{RULE}\nCONVERSATION: {title}{suffix}\nConversation ID: {native_id}\nProvider: {service}\n\
+             Service: {service}\nAccount ID: {account}\nStarted: {}\nLast message: {}\n\
              Timezone: Asia/Ulaanbaatar\nFiles:\n{listing}{RULE}\n",
                 stamp(started),
                 stamp(last)
@@ -83,8 +86,13 @@ pub fn run(store: &mut Store) -> Result<usize> {
         let footer = format!("\n{RULE}\nEND CONVERSATION\n");
         let mut used = units(&doc) + units(&footer);
         let mut ids = Vec::new();
+        let mut part_links = Vec::<(String, String, String)>::new();
         let mut filled = false;
-        let flush = |number: i64, doc: &mut String, ids: &mut Vec<i64>| -> Result<()> {
+        let flush = |number: i64,
+                     doc: &mut String,
+                     ids: &mut Vec<i64>,
+                     flushed_links: &mut Vec<(String, String, String)>|
+         -> Result<()> {
             doc.push_str(&footer);
             let sha = sha256_hex(doc.as_bytes());
             let file_id = &sha[..12];
@@ -107,117 +115,207 @@ pub fn run(store: &mut Store) -> Result<usize> {
                     return Err("pending message changed".into());
                 }
             }
+            let mut update_link = tx.prepare_cached(
+                "UPDATE file_link SET part=?1 WHERE cid=?2 AND mid=?3 AND file_id=?4 AND name=?5 AND part IS NULL",
+            )?;
+            for (mid, fid, name) in flushed_links.drain(..) {
+                update_link.execute(params![number, key, mid, fid, name])?;
+            }
             Ok(())
         };
-        {
+        struct PendingMsg {
+            role: String,
+            at_ms: i64,
+            sort_at: i64,
+            seq: i64,
+            model: Option<String>,
+            effort: Option<String>,
+            text: String,
+            revision: i64,
+            id: i64,
+            native_id: String,
+        }
+        let mut messages: Vec<PendingMsg> = {
             let mut query = tx.prepare(
-                "SELECT role, at_ms, model, effort, text, revision, id, native_id FROM message
-                 WHERE conversation_id = ?1 AND part IS NULL ORDER BY at_ms, seq, revision, id",
+                "SELECT role, at_ms, seq, model, effort, text, revision, id, native_id
+                 FROM message
+                 WHERE conversation_id = ?1 AND part IS NULL
+                 ORDER BY seq, revision, id",
             )?;
-            let mut rows = query.query([key])?;
-            while let Some(row) = rows.next()? {
-                let role: String = row.get(0)?;
-                let edited = if row.get::<_, i64>(5)? > 1 {
-                    " шинэчилсэн"
+            query
+                .query_map([key], |row| {
+                    let at_ms: i64 = row.get(1)?;
+                    Ok(PendingMsg {
+                        role: row.get(0)?,
+                        at_ms,
+                        sort_at: at_ms,
+                        seq: row.get(2)?,
+                        model: row.get(3)?,
+                        effort: row.get(4)?,
+                        text: row.get(5)?,
+                        revision: row.get(6)?,
+                        id: row.get(7)?,
+                        native_id: row.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        // O(N) neighbor timestamp fill for undated messages (replaces O(N^2) correlated subqueries).
+        if messages.iter().any(|m| m.at_ms == i64::MIN) {
+            let mut prev = i64::MIN;
+            for m in &mut messages {
+                if m.at_ms != i64::MIN {
+                    prev = m.at_ms;
                 } else {
-                    ""
-                };
-                let mut label = String::new();
-                write!(label, "\n[{}] {role}", stamp(row.get(1)?))?;
-                if role == "AI" {
-                    let model: Option<String> = row.get(2)?;
-                    let effort: Option<String> = row.get(3)?;
-                    write!(
-                        label,
-                        " (Model: {}, Effort: {})",
-                        model.unwrap_or_default(),
-                        effort.unwrap_or_default()
-                    )?;
+                    m.sort_at = prev;
                 }
-                writeln!(label, "{edited}")?;
-                let mut body: String = row.get(4)?;
-                if let Some(lines) = links.remove(&row.get::<_, String>(7)?) {
-                    body.push_str(&lines);
+            }
+            let mut next = i64::MIN;
+            for m in messages.iter_mut().rev() {
+                if m.at_ms != i64::MIN {
+                    next = m.at_ms;
+                } else if m.sort_at == i64::MIN {
+                    m.sort_at = next;
                 }
-                let mut rest = body.as_str();
-                let mut remaining = units(rest);
-                let mut first = true;
-                loop {
-                    let extra = units(&label) + 1;
-                    if filled && used + extra + remaining > LIMIT {
-                        flush(number, &mut doc, &mut ids)?;
-                        built += 1;
-                        number += 1;
-                        doc = header(number);
-                        used = units(&doc) + units(&footer);
+            }
+        }
+        messages.sort_by_key(|m| (m.sort_at, m.seq, m.revision, m.id));
+        // Attach file lines to the latest unbuilt revision of each message ID.
+        let mut last_idx_by_mid = std::collections::HashMap::<String, usize>::new();
+        for (i, m) in messages.iter().enumerate() {
+            last_idx_by_mid.insert(m.native_id.clone(), i);
+        }
+        let mut branches = tx.prepare("SELECT child,parent FROM branch_edge WHERE conversation_id=?1 AND parent IN (SELECT parent FROM branch_edge WHERE conversation_id=?1 GROUP BY parent HAVING count(*)>1)")?;
+        let forks = branches
+            .query_map([key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        drop(branches);
+        for (idx, m) in messages.into_iter().enumerate() {
+            let edited = if m.revision > 1 {
+                " шинэчилсэн"
+            } else {
+                ""
+            };
+            let mut label = String::new();
+            write!(label, "\n[{}] {}", stamp(m.at_ms), m.role)?;
+            if m.role == "AI" {
+                write!(
+                    label,
+                    " (Model: {}, Effort: {})",
+                    m.model.unwrap_or_default(),
+                    m.effort.unwrap_or_default()
+                )?;
+            }
+            if let Some(parent) = forks.get(&m.native_id) {
+                write!(label, " [Branch {} from {parent}]", m.native_id)?;
+            }
+            writeln!(label, "{edited}")?;
+            let mut body = m.text;
+            let mut msg_links = Vec::new();
+            if last_idx_by_mid.get(&m.native_id) == Some(&idx)
+                && let Some(lines) = links.remove(&m.native_id)
+            {
+                body.push_str(&lines);
+                if let Some(entries) = link_keys.remove(&m.native_id) {
+                    for (fid, name) in entries {
+                        msg_links.push((m.native_id.clone(), fid, name));
                     }
-                    let room = LIMIT
-                        .checked_sub(used + extra)
-                        .ok_or("document metadata too large")?;
-                    let (piece, tail) = if remaining <= room {
-                        (rest, "")
-                    } else {
-                        let mut left = room;
-                        let end = rest
-                            .char_indices()
-                            .find_map(|(i, c)| {
-                                if c.len_utf16() > left {
-                                    Some(i)
-                                } else {
-                                    left -= c.len_utf16();
-                                    None
-                                }
-                            })
-                            .ok_or("invalid split")?;
-                        if end == 0 {
-                            return Err("no room for message".into());
-                        }
-                        rest.split_at(end)
-                    };
-                    if first {
-                        ids.push(row.get(6)?);
-                        first = false;
-                    }
-                    writeln!(doc, "{label}{piece}")?;
-                    filled = true;
-                    let n = units(piece);
-                    used += extra + n;
-                    if tail.is_empty() {
-                        break;
-                    }
-                    remaining -= n;
-                    rest = tail;
-                    if !label.ends_with(" (continued)\n") {
-                        label.pop();
-                        label.push_str(" (continued)\n");
-                    }
-                    flush(number, &mut doc, &mut ids)?;
+                }
+            }
+            let mut rest = body.as_str();
+            let mut remaining = units(rest);
+            let mut first = true;
+            loop {
+                let extra = units(&label) + 1;
+                if filled && used + extra + remaining > LIMIT {
+                    flush(number, &mut doc, &mut ids, &mut part_links)?;
                     built += 1;
                     number += 1;
                     doc = header(number);
                     used = units(&doc) + units(&footer);
-                    filled = false;
                 }
+                let room = LIMIT
+                    .checked_sub(used + extra)
+                    .ok_or("document metadata too large")?;
+                let (piece, tail) = if remaining <= room {
+                    (rest, "")
+                } else {
+                    let mut left = room;
+                    let end = rest
+                        .char_indices()
+                        .find_map(|(i, c)| {
+                            if c.len_utf16() > left {
+                                Some(i)
+                            } else {
+                                left -= c.len_utf16();
+                                None
+                            }
+                        })
+                        .ok_or("invalid split")?;
+                    if end == 0 {
+                        return Err("no room for message".into());
+                    }
+                    rest.split_at(end)
+                };
+                if first {
+                    ids.push(m.id);
+                    part_links.append(&mut msg_links);
+                    first = false;
+                }
+                writeln!(doc, "{label}{piece}")?;
+                filled = true;
+                let n = units(piece);
+                used += extra + n;
+                if tail.is_empty() {
+                    break;
+                }
+                remaining -= n;
+                rest = tail;
+                if !label.ends_with(" (continued)\n") {
+                    label.pop();
+                    label.push_str(" (continued)\n");
+                }
+                flush(number, &mut doc, &mut ids, &mut part_links)?;
+                built += 1;
+                number += 1;
+                doc = header(number);
+                used = units(&doc) + units(&footer);
+                filled = false;
             }
         }
         if !listing.is_empty() && !filled && used > LIMIT {
             return Err("files exceed document limit".into());
         }
         if filled || !listing.is_empty() {
-            flush(number, &mut doc, &mut ids)?;
+            flush(number, &mut doc, &mut ids, &mut part_links)?;
             built += 1;
         }
-        tx.execute(
-            "UPDATE file_link SET part=? WHERE cid=? AND part IS NULL",
-            params![initial, key],
-        )?;
+        // Header-only links and any links whose message was already built in an earlier run.
+        {
+            let mut update_link = tx.prepare_cached(
+                "UPDATE file_link SET part=?1 WHERE cid=?2 AND mid=?3 AND file_id=?4 AND name=?5 AND part IS NULL",
+            )?;
+            for (fid, name) in header_links {
+                update_link.execute(params![initial, key, "", fid, name])?;
+            }
+            for (mid, entries) in link_keys {
+                for (fid, name) in entries {
+                    update_link.execute(params![initial, key, mid, fid, name])?;
+                }
+            }
+        }
         tx.commit()?;
     }
     Ok(built)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let fname = path.file_name().ok_or("missing output file name")?.to_string_lossy();
+    let fname = path
+        .file_name()
+        .ok_or("missing output file name")?
+        .to_string_lossy();
     let temp = path.with_file_name(format!("{fname}.tmp"));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -230,4 +328,78 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&temp, path)?;
     fs::File::open(path.parent().ok_or("missing output directory")?)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Conversation, Message, Role};
+
+    #[test]
+    fn file_link_records_actual_part_and_null_timestamp_stays_in_place() {
+        let root = std::env::temp_dir().join(format!("nb-build-fix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut s = Store::setup(&root).unwrap();
+        let conv = Conversation {
+            service: "claude",
+            account: "a".into(),
+            id: "c1".into(),
+            title: "Split".into(),
+            messages: vec![
+                Message {
+                    id: "m1".into(),
+                    role: Role::User,
+                    at_ms: 1000,
+                    model: None,
+                    effort: None,
+                    text: "a".repeat(700_000),
+                },
+                Message {
+                    id: "m2".into(),
+                    role: Role::Ai,
+                    at_ms: i64::MIN,
+                    model: None,
+                    effort: None,
+                    text: "b".repeat(400_000),
+                },
+                Message {
+                    id: "m3".into(),
+                    role: Role::User,
+                    at_ms: 3000,
+                    model: None,
+                    effort: None,
+                    text: "tail".into(),
+                },
+            ],
+        };
+        let (cid, _) = s.save_with_id(&conv).unwrap();
+        s.db.execute(
+            "INSERT INTO web_file(id,sha,name,at_ms) VALUES('0123456789ab','0123456789ab','f.txt',1000)",
+            [],
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT INTO file_link(cid,mid,file_id,name,part) VALUES(?,'m2','0123456789ab','f.txt',NULL)",
+            [cid],
+        )
+        .unwrap();
+        assert_eq!(run(&mut s).unwrap(), 2);
+        let m2_part: i64 =
+            s.db.query_row(
+                "SELECT part FROM message WHERE conversation_id=? AND native_id='m2'",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let link_part: i64 =
+            s.db.query_row(
+                "SELECT part FROM file_link WHERE cid=? AND mid='m2'",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(m2_part, 2);
+        assert_eq!(link_part, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -10,23 +10,24 @@ use std::io::Read;
 use std::path::Path;
 
 /// Context and markers that Codex injects under the user role. The user typed none of it.
-const INJECTED: [&str; 7] = [
+const INJECTED: [&str; 5] = [
     "<environment_context",
     "<user_instructions",
     "<permissions instructions",
     "<codex_internal_context",
-    "<image",
-    "</image",
     "# AGENTS.md instructions",
 ];
 
 fn injected(text: &str) -> bool {
     let start = text.trim_start();
+    let end = start.trim_end();
     INJECTED.iter().any(|p| start.starts_with(p))
+        || start.starts_with("<image ")
+        || start.starts_with("<image>")
+        || start.starts_with("<image\n")
+        || end == "</image>"
         // A loaded skill: the whole piece is one <skill> block with a name.
-        || (start.starts_with("<skill>")
-            && start.trim_end().ends_with("</skill>")
-            && start.contains("<name>"))
+        || (start.starts_with("<skill>") && end.ends_with("</skill>") && start.contains("<name>"))
 }
 
 /// The text of a rollout file, decompressing `.zst` (which may hold several frames).
@@ -44,7 +45,16 @@ pub fn decode(path: &Path, bytes: &[u8]) -> Result<String> {
 
 /// Identity that survives a thread being continued or forked into another file.
 fn message(role: Role, at_ms: i64, text: String) -> Message {
-    let hash = sha256_hex(format!("{at_ms}\0{}\0{text}", role.as_str()).as_bytes());
+    message_with_occurrence(role, at_ms, text, 0)
+}
+
+fn message_with_occurrence(role: Role, at_ms: i64, text: String, occurrence: usize) -> Message {
+    let seed = if occurrence == 0 {
+        format!("{at_ms}\0{}\0{text}", role.as_str())
+    } else {
+        format!("{at_ms}\0{}\0{text}\0{occurrence}", role.as_str())
+    };
+    let hash = sha256_hex(seed.as_bytes());
     Message {
         id: hash[..24].to_owned(),
         role,
@@ -232,8 +242,17 @@ pub fn threads(home: &Path) -> Result<HashMap<String, String>> {
         return Ok(HashMap::new());
     }
     let db = read_only(&path)?;
-    let mut query =
-        db.prepare("SELECT id, coalesce(nullif(name, ''), nullif(title, ''), '') FROM threads")?;
+    let mut columns = db.prepare("PRAGMA table_info(threads)")?;
+    let fields = columns
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let title = match (fields.contains("name"), fields.contains("title")) {
+        (true, true) => "coalesce(nullif(name, ''), title, '')",
+        (true, false) => "coalesce(name,'')",
+        (false, true) => "coalesce(title,'')",
+        _ => "''",
+    };
+    let mut query = db.prepare(&format!("SELECT id, {title} FROM threads"))?;
     let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -306,6 +325,8 @@ fn history_thread(id: &str, rows: Vec<(String, i64, String)>) -> Result<Option<C
 /// Uses the prompt history, else the first message kept in the thread index.
 pub fn prompts(home: &Path, wanted: &HashSet<&String>) -> Result<Vec<Conversation>> {
     let mut typed: HashMap<String, Vec<Message>> = HashMap::new();
+    let wanted_strs: HashSet<&str> = wanted.iter().map(|s| s.as_str()).collect();
+    let mut dup_counts: HashMap<(String, i64, String), usize> = HashMap::new();
     let path = home.join("history.jsonl");
     if path.exists() {
         for line in std::fs::read_to_string(path)?.lines() {
@@ -319,29 +340,38 @@ pub fn prompts(home: &Path, wanted: &HashSet<&String>) -> Result<Vec<Conversatio
             ) else {
                 continue;
             };
-            if wanted.contains(&id.to_owned()) && !text.is_empty() && !injected(text) {
-                let new = message(Role::User, seconds * 1000, text.to_owned());
+            if wanted_strs.contains(id) && !text.is_empty() && !injected(text) {
+                let at_ms = seconds * 1000;
+                let occ_key = (id.to_owned(), at_ms, text.to_owned());
+                let occ = *dup_counts
+                    .entry(occ_key)
+                    .and_modify(|n| *n += 1)
+                    .or_insert(0);
+                let new = message_with_occurrence(Role::User, at_ms, text.to_owned(), occ);
                 typed.entry(id.to_owned()).or_default().push(new);
             }
         }
     }
     let index = home.join("state_5.sqlite");
-    if index.exists() {
+    if index.exists() && !wanted.is_empty() {
         let db = read_only(&index)?;
-        let mut query = db.prepare(
-            "SELECT first_user_message, created_at FROM threads
+        let available: bool = db.query_row("SELECT count(*)=2 FROM pragma_table_info('threads') WHERE name IN ('first_user_message','created_at')", [], |r| r.get(0))?;
+        if available {
+            let mut query = db.prepare(
+                "SELECT first_user_message, created_at FROM threads
              WHERE id = ?1 AND first_user_message <> ''",
-        )?;
-        for &id in wanted {
-            if typed.contains_key(id) {
-                continue;
-            }
-            let mut rows = query.query([id])?;
-            if let Some(row) = rows.next()? {
-                let text: String = row.get(0)?;
-                if !injected(&text) {
-                    let new = message(Role::User, row.get::<_, i64>(1)? * 1000, text);
-                    typed.insert(id.clone(), vec![new]);
+            )?;
+            for &id in wanted {
+                if typed.contains_key(id) {
+                    continue;
+                }
+                let mut rows = query.query([id])?;
+                if let Some(row) = rows.next()? {
+                    let text: String = row.get(0)?;
+                    if !injected(&text) {
+                        let new = message(Role::User, row.get::<_, i64>(1)? * 1000, text);
+                        typed.insert(id.clone(), vec![new]);
+                    }
                 }
             }
         }
@@ -350,4 +380,33 @@ pub fn prompts(home: &Path, wanted: &HashSet<&String>) -> Result<Vec<Conversatio
         .into_iter()
         .map(|(id, messages)| conversation(id, messages))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_same_second_duplicate_prompts_and_tightened_injected_filter() {
+        assert!(!injected("<image_url> is a tag I am asking about"));
+        assert!(injected("<image name=\"a.png\">"));
+        assert!(injected("</image>"));
+        let root = std::env::temp_dir().join(format!("nb-codex-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("history.jsonl"),
+            "{\"session_id\":\"s1\",\"ts\":100,\"text\":\"ok\"}\n\
+             {\"session_id\":\"s1\",\"ts\":100,\"text\":\"ok\"}\n",
+        )
+        .unwrap();
+        let id = "s1".to_owned();
+        let mut wanted = HashSet::new();
+        wanted.insert(&id);
+        let convs = prompts(&root, &wanted).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].messages.len(), 2);
+        assert_ne!(convs[0].messages[0].id, convs[0].messages[1].id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

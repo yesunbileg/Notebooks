@@ -76,29 +76,40 @@ fn matches_file(path: &Path, sha: &str, size: u64) -> Result<bool> {
     Ok(file_digest(path, size)? == sha)
 }
 
-const RECEIPT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS file_receipt(
-    service        TEXT NOT NULL,
-    account        TEXT NOT NULL,
-    chat_id        TEXT NOT NULL,
-    mid            TEXT NOT NULL,
-    native_ref     TEXT NOT NULL,
-    descriptor_sha TEXT NOT NULL,
-    name           TEXT NOT NULL,
-    size           INTEGER NOT NULL,
-    at_ms          INTEGER NOT NULL,
-    file_id        TEXT NOT NULL REFERENCES web_file(id),
-    sha256         TEXT NOT NULL,
-    PRIMARY KEY(service, account, chat_id, mid, native_ref)
-) WITHOUT ROWID;";
-
-fn ensure_receipt_table(db: &rusqlite::Connection) -> Result<()> {
-    db.execute_batch(RECEIPT_SCHEMA)?;
-    Ok(())
+/// Removes orphaned `.partial` staging files older than `max_age`.
+pub fn cleanup_stale_incoming(root: &Path, max_age: std::time::Duration) -> Result<usize> {
+    let stage = root.join(".data/incoming");
+    if !stage.try_exists()? || stage.is_symlink() {
+        return Ok(0);
+    }
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in fs::read_dir(&stage)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "partial") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let _ = fs::remove_file(&path);
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn ref_native_id(v: &Value) -> Option<&str> {
     for k in ["native_ref", "source_id", "ref_id", "image", "path"] {
-        if let Some(s) = v[k].as_str().filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)) {
+        if let Some(s) = v[k]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        {
             return Some(s);
         }
     }
@@ -114,7 +125,9 @@ fn descriptor_sha(
     at: i64,
 ) -> Result<String> {
     let (service, account, chat_id) = scope;
-    let bytes = serde_json::to_vec(&json!([1, service, account, chat_id, mid, native_ref, name, size, at]))?;
+    let bytes = serde_json::to_vec(&json!([
+        1, service, account, chat_id, mid, native_ref, name, size, at
+    ]))?;
     Ok(sha256_hex(&bytes))
 }
 
@@ -127,7 +140,6 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
     let chat_id = field(v, "id")?;
     let refs = v["refs"].as_array().ok_or("missing refs")?;
     let store = Store::open_writer(root)?;
-    ensure_receipt_table(&store.db)?;
     let cid: Option<i64> = store
         .db
         .query_row(
@@ -145,6 +157,7 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
         return Ok(json!({"ok":true,"verified":verified,"pending":pending}));
     };
     let mut seen = std::collections::HashSet::new();
+    let mut disk_cache = std::collections::HashMap::<std::path::PathBuf, Option<String>>::new();
     for (index, r) in refs.iter().enumerate() {
         let Some(native_ref) = ref_native_id(r) else {
             pending.push(index);
@@ -162,7 +175,9 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
         if !seen.insert((mid.to_owned(), native_ref.to_owned())) {
             return Err("duplicate ref in receipt check".into());
         }
-        let Ok(desc_sha) = descriptor_sha((service, account, chat_id), mid, native_ref, name, size, at) else {
+        let Ok(desc_sha) =
+            descriptor_sha((service, account, chat_id), mid, native_ref, name, size, at)
+        else {
             pending.push(index);
             continue;
         };
@@ -188,7 +203,11 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
         }
         let wf_meta: Option<(String, i64)> = store
             .db
-            .query_row("SELECT name, at_ms FROM web_file WHERE id=?", [&file_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(
+                "SELECT name, at_ms FROM web_file WHERE id=?",
+                [&file_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
         let Some((wf_name, wf_at)) = wf_meta else {
             pending.push(index);
@@ -199,11 +218,14 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
             continue;
         };
         let disk_path = root.join("Files").join(target.0).join(target.1);
-        if disk_path.is_symlink() || !disk_path.is_file() {
-            pending.push(index);
-            continue;
-        }
-        if matches_file(&disk_path, &db_sha, size).unwrap_or(false) {
+        let actual = disk_cache.entry(disk_path.clone()).or_insert_with(|| {
+            if disk_path.is_symlink() || !disk_path.is_file() {
+                None
+            } else {
+                file_digest(&disk_path, size).ok()
+            }
+        });
+        if actual.as_deref() == Some(db_sha.as_str()) {
             verified.push(json!({
                 "index": index,
                 "native_ref": native_ref,
@@ -225,7 +247,12 @@ pub fn save(root: &Path, v: &Value) -> Result<Value> {
     if field(v, "sha")? != sha || v["size"].as_u64() != Some(bytes.len() as u64) {
         return Err("invalid bytes".into());
     }
-    publish(&mut Store::open_writer(root)?, v, &sha, &bytes[..])
+    publish(
+        &mut Store::open_writer(root)?,
+        v,
+        &sha,
+        FileSource::Bytes(&bytes),
+    )
 }
 
 fn staging_path(root: &Path, v: &Value, ranged: bool, digest: &str) -> Result<std::path::PathBuf> {
@@ -333,9 +360,9 @@ pub fn save_chunk(root: &Path, v: &Value) -> Result<Value> {
         fs::remove_file(&path)?;
         return Err("invalid assembled file".into());
     }
-    let mut result = publish(&mut store, v, &sha, fs::File::open(&path)?)?;
+    let mut result = publish(&mut store, v, &sha, FileSource::Staged(&path))?;
     result["sha256"] = json!(sha);
-    fs::remove_file(&path)?;
+    let _ = fs::remove_file(&path);
     result["next"] = json!(next);
     Ok(result)
 }
@@ -353,7 +380,12 @@ fn is_web_service(service: &str) -> bool {
     )
 }
 
-fn publish(store: &mut Store, v: &Value, sha: &str, mut source: impl Read) -> Result<Value> {
+enum FileSource<'a> {
+    Bytes(&'a [u8]),
+    Staged(&'a Path),
+}
+
+fn publish(store: &mut Store, v: &Value, sha: &str, source: FileSource<'_>) -> Result<Value> {
     if !is_web_service(field(v, "service")?) {
         return Err("non-web service files are not allowed in Files".into());
     }
@@ -363,7 +395,6 @@ fn publish(store: &mut Store, v: &Value, sha: &str, mut source: impl Read) -> Re
     let id = &sha[..12];
     let mut target = leaf(name, id, at)?;
     let root = store.root.clone();
-    ensure_receipt_table(&store.db)?;
     let tx = store.db.transaction()?;
     let cid = reference(&tx, v)?;
     let mid = v["mid"].as_str().ok_or("missing reference")?;
@@ -391,27 +422,49 @@ fn publish(store: &mut Store, v: &Value, sha: &str, mut source: impl Read) -> Re
         return Err("unsafe file".into());
     }
     if !path.try_exists()? {
-        let tmp = dir.join(format!(".{sha}.partial"));
-        if tmp.try_exists()? {
-            fs::remove_file(&tmp)?;
+        match source {
+            FileSource::Staged(staged) => {
+                // Single-filesystem move avoids copying and re-hashing multi-MB staged files.
+                if fs::rename(staged, &path).is_err() {
+                    let tmp = dir.join(format!(".{sha}.partial"));
+                    if tmp.try_exists()? {
+                        fs::remove_file(&tmp)?;
+                    }
+                    let mut file = fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&tmp)?;
+                    if std::io::copy(&mut fs::File::open(staged)?, &mut file)? != size {
+                        return Err("file length changed".into());
+                    }
+                    file.sync_all()?;
+                    fs::hard_link(&tmp, &path)?;
+                    fs::remove_file(tmp)?;
+                }
+                fs::File::open(&dir)?.sync_all()?;
+            }
+            FileSource::Bytes(bytes) => {
+                if bytes.len() as u64 != size {
+                    return Err("file length changed".into());
+                }
+                let tmp = dir.join(format!(".{sha}.partial"));
+                if tmp.try_exists()? {
+                    fs::remove_file(&tmp)?;
+                }
+                let mut file = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                fs::hard_link(&tmp, &path)?;
+                fs::remove_file(tmp)?;
+                fs::File::open(&dir)?.sync_all()?;
+            }
         }
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        if std::io::copy(&mut source, &mut file)? != size {
-            return Err("file length changed".into());
-        }
-        file.sync_all()?;
-        if !matches_file(&tmp, sha, size)? {
-            return Err("file digest changed".into());
-        }
-        fs::hard_link(&tmp, &path)?;
-        fs::remove_file(tmp)?;
-        fs::File::open(&dir)?.sync_all()?;
-    }
-    if !matches_file(&path, sha, size)? {
+    } else if !matches_file(&path, sha, size)? {
         return Err("damaged file".into());
     }
     tx.execute(

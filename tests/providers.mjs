@@ -24,17 +24,24 @@ function makeBlob(bytes) {
   const buf = Buffer.from(bytes);
   return {
     size: buf.length,
-    async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
-    slice(start, end) { return makeBlob(buf.subarray(start, end)); },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+    slice(start, end) {
+      return makeBlob(buf.subarray(start, end));
+    },
   };
 }
 
 class MockFileReader {
   readAsDataURL(blob) {
-    blob.arrayBuffer().then(ab => {
-      this.result = "data:application/octet-stream;base64," + Buffer.from(ab).toString("base64");
-      this.onload?.();
-    }).catch(e => this.onerror?.(e));
+    blob
+      .arrayBuffer()
+      .then(ab => {
+        this.result = "data:application/octet-stream;base64," + Buffer.from(ab).toString("base64");
+        this.onload?.();
+      })
+      .catch(e => this.onerror?.(e));
   }
 }
 
@@ -49,8 +56,12 @@ function jsonResp(body, status = 200, headers = {}) {
         return headers[lower] ?? null;
       },
     },
-    async json() { return body; },
-    async blob() { return makeBlob(Buffer.from(JSON.stringify(body))); },
+    async json() {
+      return body;
+    },
+    async blob() {
+      return makeBlob(Buffer.from(JSON.stringify(body)));
+    },
   };
 }
 
@@ -97,6 +108,7 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
   try {
     assert.equal(spawnSync(binary, ["setup"], { env }).status, 0);
 
+    let asDocument = false;
     let hit429 = false;
     let activeAcc = ACC_A;
     let activeOrg = ORG_A;
@@ -169,8 +181,8 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
               files: [
                 {
                   success: true,
-                  file_kind: "image",
-                  file_name: "pic.png",
+                  file_kind: asDocument ? "document" : "image",
+                  file_name: asDocument ? "upload.pdf" : "pic.png",
                   file_uuid: IMG_1,
                   size_bytes: 3,
                   created_at: "2026-12-28T10:00:00Z",
@@ -184,7 +196,10 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
               sender: "assistant",
               created_at: "2026-12-28T10:00:01Z",
               truncated: false,
-              content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "Branch A" }],
+              content: [
+                { type: "thinking", thinking: "hmm" },
+                { type: "text", text: "Branch A" },
+              ],
               attachments: [],
               files: [],
             },
@@ -194,7 +209,11 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
               sender: "assistant",
               created_at: "2026-12-28T10:00:02Z",
               truncated: false,
-              content: [{ type: "tool_use", name: "x" }, { type: "tool_result", content: "ok" }, { type: "text", text: "Branch B /mnt/user-data/outputs/big.bin" }],
+              content: [
+                { type: "tool_use", name: "x" },
+                { type: "tool_result", content: "ok" },
+                { type: "text", text: "Branch B /mnt/user-data/outputs/big.bin" },
+              ],
               attachments: [],
               files: [],
             },
@@ -204,14 +223,30 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
       if (u.pathname === `/api/organizations/${ORG_A}/conversations/${CID_1}/wiggle/list-files`) {
         return jsonResp({
           success: true,
-          files_metadata: [{ path: "/mnt/user-data/outputs/big.bin", size: bigBytes.length, created_at: "2026-12-28T10:00:02Z" }],
+          files_metadata: [
+            { path: "/mnt/user-data/outputs/big.bin", size: bigBytes.length, created_at: "2026-12-28T10:00:02Z" },
+          ],
         });
       }
       if (u.pathname === `/api/organizations/${ORG_A}/files/${IMG_1}/contents`) {
-        return { ok: true, status: 200, headers: { get: () => "image/png" }, async blob() { return makeBlob(Buffer.from("abc")); } };
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "image/png" },
+          async blob() {
+            return makeBlob(Buffer.from("abc"));
+          },
+        };
       }
       if (u.pathname === `/api/organizations/${ORG_A}/conversations/${CID_1}/wiggle/download-file`) {
-        return { ok: true, status: 200, headers: { get: () => "application/octet-stream" }, async blob() { return makeBlob(bigBytes); } };
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/octet-stream" },
+          async blob() {
+            return makeBlob(bigBytes);
+          },
+        };
       }
       return jsonResp({ error: "not_found" }, 404);
     };
@@ -222,14 +257,22 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
 
     assert.equal(await claude("identify"), expectedKey);
     assert.equal(await duet("identify"), expectedKey);
-    assert.deepEqual([...await claude("list", expectedKey)], [CID_1, CID_2, CID_PROJ]);
-    assert.deepEqual([...await duet("list", expectedKey)], [CID_2]);
+    assert.deepEqual([...(await claude("list", expectedKey))], [CID_1, CID_2, CID_PROJ]);
+    assert.deepEqual([...(await duet("list", expectedKey))], [CID_2]);
 
     // Verify 429 error exposes status, code, and retryAfterMs for accounts.js backoff.
     hit429 = true;
-    await assert.rejects(() => claude("list", expectedKey), err => err.status === 429 && err.code === "RATE_LIMIT" && err.retryAfterMs === 3000);
+    await assert.rejects(
+      () => claude("list", expectedKey),
+      err => err.status === 429 && err.code === "RATE_LIMIT" && err.retryAfterMs === 3000,
+    );
 
     // Read chat + import into Rust
+    asDocument = true;
+    const pdf = await claude("read", expectedKey, CID_1);
+    assert.equal(pdf.refs[0].name, "upload.pdf");
+    assert.equal(pdf.refs[0].image, IMG_1);
+    asDocument = false;
     const chat = await claude("read", expectedKey, CID_1);
     assert.equal(chat.messages.length, 3);
     assert.equal(chat.refs.length, 2);
@@ -255,6 +298,7 @@ test("claude + claude_duet: projects, cursor pagination, branches, 429, files, m
     assert.equal(sendNative(env, dMem).ok, true);
     const activeMem = readFileSync(join(root, ".data/memory-1.txt"), "utf8");
     assert.equal(activeMem.split("Shared Claude Fact").length - 1, 1, "shared Claude/Duet memory must be deduplicated");
+    assert.equal(activeMem.split("Prefer Rust").length, 2);
     assert.ok(activeMem.includes("Duet rule"), "Duet-only cowork instructions must be preserved");
 
     // Account switch must fail closed
@@ -276,10 +320,21 @@ test("chatgpt_codex: cursor pagination, no completed filter, no token leak, Rust
     const fetchMock = async input => {
       const u = new URL(input.toString(), "https://chatgpt.com");
       if (u.pathname === "/api/auth/session") {
-        return jsonResp({ accessToken: SECRET_TOKEN, user: { id: "user-1", email: "c@example.test" }, account: { id: "acct-1" } });
+        return jsonResp({
+          accessToken: SECRET_TOKEN,
+          user: { id: "user-1", email: "c@example.test" },
+          account: { id: "acct-1" },
+        });
       }
       if (u.pathname === "/backend-api/wham/accounts/check") {
-        return jsonResp({ default_account_id: "acct-default", account_ordering: ["acct-default", "acct-1"], accounts: [{ id: "acct-default", is_deactivated: false }, { id: "acct-1", is_deactivated: false }] });
+        return jsonResp({
+          default_account_id: "acct-default",
+          account_ordering: ["acct-default", "acct-1"],
+          accounts: [
+            { id: "acct-default", is_deactivated: false },
+            { id: "acct-1", is_deactivated: false },
+          ],
+        });
       }
       if (u.pathname === "/backend-api/wham/environments") {
         return jsonResp([{ id: "env-1", name: "Repo", instructions: "Run cargo test" }]);
@@ -345,7 +400,11 @@ test("chatgpt_dots: fails closed on 404, imports Dot instructions & chats when a
     const fetchMock = async input => {
       const u = new URL(input.toString(), "https://chatgpt.com");
       if (u.pathname === "/api/auth/session") {
-        return jsonResp({ accessToken: SECRET_TOKEN, user: { id: "user-d", email: "d@example.test" }, account: { id: "acct-d" } });
+        return jsonResp({
+          accessToken: SECRET_TOKEN,
+          user: { id: "user-d", email: "d@example.test" },
+          account: { id: "acct-d" },
+        });
       }
       if (u.pathname === "/backend-api/accounts/check/v4-2023-04-27") {
         return jsonResp({ account_ordering: ["acct-d"], accounts: { "acct-d": {} } });
@@ -371,7 +430,7 @@ test("chatgpt_dots: fails closed on 404, imports Dot instructions & chats when a
     await assert.rejects(() => dots("memory", key), /404/);
 
     dotsEnabled = true;
-    assert.deepEqual([...await dots("list", key)], ["dot-1"]);
+    assert.deepEqual([...(await dots("list", key))], ["dot-1"]);
     const mem = await dots("memory", key);
     assert.ok(!JSON.stringify(mem).includes(SECRET_TOKEN));
     assert.equal(sendNative(env, mem).ok, true);
@@ -392,11 +451,17 @@ test("claude + claude_duet: null profile fields succeed, invalid profile types f
     `https://claude.ai/edge-api/bootstrap/${ORG_A}/app_start`,
     `https://claude.ai/api/organizations/${ORG_A}/chat_conversations_v2?limit=30&offset=0&archived=false`,
   ];
-  let profileBody = { conversation_preferences: null, cowork_global_instructions: null, cowork_instructions_union: false };
+  let profileBody = {
+    conversation_preferences: null,
+    cowork_global_instructions: null,
+    cowork_instructions_union: false,
+  };
   const fetchMock = async input => {
     const u = new URL(input.toString(), "https://claude.ai");
     if (u.pathname === `/edge-api/bootstrap/${ORG_A}/app_start`) {
-      return jsonResp({ account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] } });
+      return jsonResp({
+        account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] },
+      });
     }
     if (u.pathname === "/api/account_profile") return jsonResp(profileBody);
     if (u.pathname === `/api/organizations/${ORG_A}/memory`) return jsonResp({ memory: "" });
@@ -432,28 +497,28 @@ test("malformed schemas fail closed, duet never duplicates CLAUDE_AI, and checkp
     const duetFetch = async input => {
       const u = new URL(input.toString(), "https://claude.ai");
       if (u.pathname === `/edge-api/bootstrap/${ORG_A}/app_start`) {
-        return jsonResp({ account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] } });
+        return jsonResp({
+          account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] },
+        });
       }
       if (u.pathname === `/api/organizations/${ORG_A}/chat_conversations_v2`) {
         return jsonResp({
-          data: [
-            { uuid: CID_1, platform: "CLAUDE_AI" },
-            { uuid: CID_2 },
-            { uuid: CID_PROJ, platform: "DUET" },
-          ],
+          data: [{ uuid: CID_1, platform: "CLAUDE_AI" }, { uuid: CID_2 }, { uuid: CID_PROJ, platform: "DUET" }],
           has_more: false,
         });
       }
       return jsonResp({ error: "not_found" }, 404);
     };
     const duet = loadAdapter("claude_duet.js", "claude_duet", "https://claude.ai", resources, duetFetch);
-    assert.deepEqual([...await duet("list", `${ACC_A}/${ORG_A}`)], [CID_PROJ]);
+    assert.deepEqual([...(await duet("list", `${ACC_A}/${ORG_A}`))], [CID_PROJ]);
 
     // 2. Truncated Claude message or unknown block type must fail closed.
     const claudeBadFetch = async input => {
       const u = new URL(input.toString(), "https://claude.ai");
       if (u.pathname === `/edge-api/bootstrap/${ORG_A}/app_start`) {
-        return jsonResp({ account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] } });
+        return jsonResp({
+          account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] },
+        });
       }
       if (u.pathname === `/api/organizations/${ORG_A}/chat_conversations_v2`) {
         return jsonResp({ data: [{ uuid: CID_1 }], has_more: false });
@@ -462,27 +527,47 @@ test("malformed schemas fail closed, duet never duplicates CLAUDE_AI, and checkp
         return jsonResp({
           uuid: CID_1,
           name: "Bad",
-          chat_messages: [{ uuid: "m1", sender: "human", created_at: "2026-12-28T10:00:00Z", truncated: true, content: [], files: [], attachments: [] }],
+          chat_messages: [
+            {
+              uuid: "m1",
+              sender: "human",
+              created_at: "2026-12-28T10:00:00Z",
+              truncated: true,
+              content: [],
+              files: [],
+              attachments: [],
+            },
+          ],
         });
       }
       return jsonResp({ error: "not_found" }, 404);
     };
-    const claudeBad = loadAdapter("claude.js", "claude", "https://claude.ai", [...resources, `https://claude.ai/api/organizations/${ORG_A}/chat_conversations_v2`], claudeBadFetch);
+    const claudeBad = loadAdapter(
+      "claude.js",
+      "claude",
+      "https://claude.ai",
+      [...resources, `https://claude.ai/api/organizations/${ORG_A}/chat_conversations_v2`],
+      claudeBadFetch,
+    );
     await assert.rejects(() => claudeBad("read", `${ACC_A}/${ORG_A}`, CID_1));
 
     // 3. Malformed Codex accounts/check (object instead of array) and missing turns fail closed.
     const codexBadAcct = loadAdapter("chatgpt_codex.js", "chatgpt_codex", "https://chatgpt.com", [], async input => {
       const u = new URL(input.toString(), "https://chatgpt.com");
-      if (u.pathname === "/api/auth/session") return jsonResp({ accessToken: "tok", user: { id: "u1" }, account: { id: "a1" } });
-      if (u.pathname === "/backend-api/wham/accounts/check") return jsonResp({ default_account_id: "a1", accounts: { a1: {} } });
+      if (u.pathname === "/api/auth/session")
+        return jsonResp({ accessToken: "tok", user: { id: "u1" }, account: { id: "a1" } });
+      if (u.pathname === "/backend-api/wham/accounts/check")
+        return jsonResp({ default_account_id: "a1", accounts: { a1: {} } });
       return jsonResp({}, 404);
     });
     await assert.rejects(() => codexBadAcct("identify"));
 
     const codexBadTask = loadAdapter("chatgpt_codex.js", "chatgpt_codex", "https://chatgpt.com", [], async input => {
       const u = new URL(input.toString(), "https://chatgpt.com");
-      if (u.pathname === "/api/auth/session") return jsonResp({ accessToken: "tok", user: { id: "u1" }, account: { id: "a1" } });
-      if (u.pathname === "/backend-api/wham/accounts/check") return jsonResp({ default_account_id: "a1", account_ordering: ["a1"], accounts: [{ id: "a1" }] });
+      if (u.pathname === "/api/auth/session")
+        return jsonResp({ accessToken: "tok", user: { id: "u1" }, account: { id: "a1" } });
+      if (u.pathname === "/backend-api/wham/accounts/check")
+        return jsonResp({ default_account_id: "a1", account_ordering: ["a1"], accounts: [{ id: "a1" }] });
       if (u.pathname === "/backend-api/wham/tasks/bad_task") return jsonResp({ id: "bad_task", title: "No turns" });
       return jsonResp({ detail: "not found" }, 404);
     });
@@ -491,23 +576,49 @@ test("malformed schemas fail closed, duet never duplicates CLAUDE_AI, and checkp
     // 4. Dots 404 exposes FEATURE_UNAVAILABLE (distinct from empty list).
     const dots404 = loadAdapter("chatgpt_dots.js", "chatgpt_dots", "https://chatgpt.com", [], async input => {
       const u = new URL(input.toString(), "https://chatgpt.com");
-      if (u.pathname === "/api/auth/session") return jsonResp({ accessToken: "tok", user: { id: "u1" }, account: { id: "a1" } });
-      if (u.pathname === "/backend-api/accounts/check/v4-2023-04-27") return jsonResp({ account_ordering: ["a1"], accounts: { a1: {} } });
+      if (u.pathname === "/api/auth/session")
+        return jsonResp({ accessToken: "tok", user: { id: "u1" }, account: { id: "a1" } });
+      if (u.pathname === "/backend-api/accounts/check/v4-2023-04-27")
+        return jsonResp({ account_ordering: ["a1"], accounts: { a1: {} } });
       return jsonResp({ detail: "not found" }, 404);
     });
-    await assert.rejects(() => dots404("list", "u1/a1"), err => err.code === "FEATURE_UNAVAILABLE" && err.status === 404);
+    await assert.rejects(
+      () => dots404("list", "u1/a1"),
+      err => err.code === "FEATURE_UNAVAILABLE" && err.status === 404,
+    );
 
     // 5. Real Rust checkpoint isolation: claude and claude_duet sharing the same account key never collide.
     const acct = `${ACC_A}/${ORG_A}`;
     const r1 = sendNative(env, { version: 1, service: "claude", account: acct, op: "sync-start", items: [CID_1] });
-    const r2 = sendNative(env, { version: 1, service: "claude_duet", account: acct, op: "sync-start", items: [CID_PROJ] });
+    const r2 = sendNative(env, {
+      version: 1,
+      service: "claude_duet",
+      account: acct,
+      op: "sync-start",
+      items: [CID_PROJ],
+    });
     assert.equal(r1.ok, true);
     assert.equal(r2.ok, true);
     assert.notEqual(r1.run, r2.run);
-    assert.deepEqual(sendNative(env, { version: 1, service: "claude", account: acct, op: "sync-state" }).pending, [CID_1]);
-    assert.deepEqual(sendNative(env, { version: 1, service: "claude_duet", account: acct, op: "sync-state" }).pending, [CID_PROJ]);
+    assert.deepEqual(sendNative(env, { version: 1, service: "claude", account: acct, op: "sync-state" }).pending, [
+      CID_1,
+    ]);
+    assert.deepEqual(sendNative(env, { version: 1, service: "claude_duet", account: acct, op: "sync-state" }).pending, [
+      CID_PROJ,
+    ]);
     // Cross-service ack with another service's run must fail.
-    assert.equal(sendNative(env, { version: 1, service: "claude_duet", account: acct, op: "sync-ack", run: r1.run, id: CID_PROJ, empty: true }).ok, false);
+    assert.equal(
+      sendNative(env, {
+        version: 1,
+        service: "claude_duet",
+        account: acct,
+        op: "sync-ack",
+        run: r1.run,
+        id: CID_PROJ,
+        empty: true,
+      }).ok,
+      false,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -524,7 +635,9 @@ test("fail-closed list, detail, branch, memory, and account recheck regressions"
     loadAdapter("claude.js", "claude", "https://claude.ai", resources, async input => {
       const u = new URL(input.toString(), "https://claude.ai");
       if (u.pathname === `/edge-api/bootstrap/${ORG_A}/app_start`) {
-        return jsonResp({ account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] } });
+        return jsonResp({
+          account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] },
+        });
       }
       if (overrides[u.pathname]) return overrides[u.pathname](u);
       if (u.pathname === `/api/organizations/${ORG_A}/chat_conversations_v2`) {
@@ -535,39 +648,80 @@ test("fail-closed list, detail, branch, memory, and account recheck regressions"
     });
 
   await assert.rejects(
-    () => makeClaude({ [`/api/organizations/${ORG_A}/projects`]: () => jsonResp({ bad: true }) })("list", `${ACC_A}/${ORG_A}`),
-    /projects/
+    () =>
+      makeClaude({ [`/api/organizations/${ORG_A}/projects`]: () => jsonResp({ bad: true }) })(
+        "list",
+        `${ACC_A}/${ORG_A}`,
+      ),
+    /projects/,
   );
   await assert.rejects(
-    () => makeClaude({ [`/api/organizations/${ORG_A}/projects`]: () => jsonResp([{ uuid: "not-a-uuid" }]) })("list", `${ACC_A}/${ORG_A}`),
-    /project entry/
+    () =>
+      makeClaude({ [`/api/organizations/${ORG_A}/projects`]: () => jsonResp([{ uuid: "not-a-uuid" }]) })(
+        "list",
+        `${ACC_A}/${ORG_A}`,
+      ),
+    /project entry/,
   );
-  await assert.rejects(
-    () => makeClaude({ [`/api/organizations/${ORG_A}/chat_conversations_v2`]: () => jsonResp([{ uuid: "bad" }]) })("list", `${ACC_A}/${ORG_A}`)
+  await assert.rejects(() =>
+    makeClaude({ [`/api/organizations/${ORG_A}/chat_conversations_v2`]: () => jsonResp([{ uuid: "bad" }]) })(
+      "list",
+      `${ACC_A}/${ORG_A}`,
+    ),
   );
   let cPage = 0;
   await assert.rejects(
-    () => makeClaude({ [`/api/organizations/${ORG_A}/chat_conversations_v2`]: () => jsonResp({ data: [{ uuid: cPage++ === 0 ? CID_1 : CID_2 }], has_more: true, next_cursor: "loop" }) })("list", `${ACC_A}/${ORG_A}`),
-    /cursor loop/
+    () =>
+      makeClaude({
+        [`/api/organizations/${ORG_A}/chat_conversations_v2`]: () =>
+          jsonResp({ data: [{ uuid: cPage++ === 0 ? CID_1 : CID_2 }], has_more: true, next_cursor: "loop" }),
+      })("list", `${ACC_A}/${ORG_A}`),
+    /cursor loop/,
   );
-  await assert.rejects(
-    () => makeClaude({
-      [`/api/organizations/${ORG_A}/chat_conversations/${CID_1}`]: () => jsonResp({
-        uuid: CID_1,
-        name: "Bad",
-        chat_messages: [{ uuid: "m1", parent_message_uuid: 123, sender: "human", created_at: "2026-12-28T10:00:00Z", truncated: false, content: [{ type: "text", text: "ok" }], files: [], attachments: [] }],
-      }),
-    })("read", `${ACC_A}/${ORG_A}`, CID_1)
-  );
-  await assert.rejects(
-    () => makeClaude({
-      [`/api/organizations/${ORG_A}/chat_conversations/${CID_1}`]: () => jsonResp({
-        uuid: CID_1,
-        name: "BadText",
-        chat_messages: [{ uuid: "m1", parent_message_uuid: null, sender: "human", created_at: "2026-12-28T10:00:00Z", truncated: false, content: [], text: { bad: true }, files: [], attachments: [] }],
-      }),
+  await assert.rejects(() =>
+    makeClaude({
+      [`/api/organizations/${ORG_A}/chat_conversations/${CID_1}`]: () =>
+        jsonResp({
+          uuid: CID_1,
+          name: "Bad",
+          chat_messages: [
+            {
+              uuid: "m1",
+              parent_message_uuid: 123,
+              sender: "human",
+              created_at: "2026-12-28T10:00:00Z",
+              truncated: false,
+              content: [{ type: "text", text: "ok" }],
+              files: [],
+              attachments: [],
+            },
+          ],
+        }),
     })("read", `${ACC_A}/${ORG_A}`, CID_1),
-    /message text/
+  );
+  await assert.rejects(
+    () =>
+      makeClaude({
+        [`/api/organizations/${ORG_A}/chat_conversations/${CID_1}`]: () =>
+          jsonResp({
+            uuid: CID_1,
+            name: "BadText",
+            chat_messages: [
+              {
+                uuid: "m1",
+                parent_message_uuid: null,
+                sender: "human",
+                created_at: "2026-12-28T10:00:00Z",
+                truncated: false,
+                content: [],
+                text: { bad: true },
+                files: [],
+                attachments: [],
+              },
+            ],
+          }),
+      })("read", `${ACC_A}/${ORG_A}`, CID_1),
+    /message text/,
   );
 
   // 2. Duet: 404 exposes FEATURE_UNAVAILABLE and cursor loop fails closed
@@ -575,18 +729,27 @@ test("fail-closed list, detail, branch, memory, and account recheck regressions"
     loadAdapter("claude_duet.js", "claude_duet", "https://claude.ai", resources, async input => {
       const u = new URL(input.toString(), "https://claude.ai");
       if (u.pathname === `/edge-api/bootstrap/${ORG_A}/app_start`) {
-        return jsonResp({ account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] } });
+        return jsonResp({
+          account: { uuid: ACC_A, email_address: "u@e.test", memberships: [{ organization: { uuid: ORG_A } }] },
+        });
       }
       return handler(u);
     });
   await assert.rejects(
     () => makeDuet(() => jsonResp({ error: "not_found" }, 404))("list", `${ACC_A}/${ORG_A}`),
-    err => err.code === "FEATURE_UNAVAILABLE" && err.status === 404
+    err => err.code === "FEATURE_UNAVAILABLE" && err.status === 404,
   );
   let dPage = 0;
   await assert.rejects(
-    () => makeDuet(() => jsonResp({ data: [{ uuid: dPage++ === 0 ? CID_1 : CID_2, platform: "DUET" }], has_more: true, next_cursor: "same" }))("list", `${ACC_A}/${ORG_A}`),
-    /cursor loop/
+    () =>
+      makeDuet(() =>
+        jsonResp({
+          data: [{ uuid: dPage++ === 0 ? CID_1 : CID_2, platform: "DUET" }],
+          has_more: true,
+          next_cursor: "same",
+        }),
+      )("list", `${ACC_A}/${ORG_A}`),
+    /cursor loop/,
   );
 
   // 3. Dots: invalid list item, invalid memory entry, unknown role, bad content, id mismatch, failed recheck
@@ -607,27 +770,44 @@ test("fail-closed list, detail, branch, memory, and account recheck regressions"
   };
   await assert.rejects(
     () => makeDots(() => jsonResp({ items: [{ name: "missing-id" }], cursor: null }))("list", "u1/a1"),
-    /Invalid Dot list item/
+    /Invalid Dot list item/,
   );
   await assert.rejects(
-    () => makeDots(() => jsonResp({ items: [{ id: "d1", instructions: { bad: true } }], cursor: null }))("memory", "u1/a1"),
-    /Invalid Dot instructions/
+    () =>
+      makeDots(() => jsonResp({ items: [{ id: "d1", instructions: { bad: true } }], cursor: null }))("memory", "u1/a1"),
+    /Invalid Dot instructions/,
   );
   await assert.rejects(
     () => makeDots(() => jsonResp({ id: "other", messages: [] }))("read", "u1/a1", "dot-1"),
-    /id mismatch/
+    /id mismatch/,
   );
   await assert.rejects(
-    () => makeDots(() => jsonResp({ id: "dot-1", messages: [{ id: "m1", role: "mystery", text: "hi", created_at: "2026-12-28T10:00:00Z" }] }))("read", "u1/a1", "dot-1"),
-    /Unknown Dot message role/
+    () =>
+      makeDots(() =>
+        jsonResp({
+          id: "dot-1",
+          messages: [{ id: "m1", role: "mystery", text: "hi", created_at: "2026-12-28T10:00:00Z" }],
+        }),
+      )("read", "u1/a1", "dot-1"),
+    /Unknown Dot message role/,
   );
   await assert.rejects(
-    () => makeDots(() => jsonResp({ id: "dot-1", messages: [{ id: "m1", role: "user", content: [{ text: "nested" }], created_at: "2026-12-28T10:00:00Z" }] }))("read", "u1/a1", "dot-1"),
-    /Invalid Dot message content/
+    () =>
+      makeDots(() =>
+        jsonResp({
+          id: "dot-1",
+          messages: [{ id: "m1", role: "user", content: [{ text: "nested" }], created_at: "2026-12-28T10:00:00Z" }],
+        }),
+      )("read", "u1/a1", "dot-1"),
+    /Invalid Dot message content/,
   );
   await assert.rejects(
-    () => makeDots(() => jsonResp({ items: [], cursor: null }), () => jsonResp({}, 500))("list", "u1/a1"),
-    err => err.status === 500
+    () =>
+      makeDots(
+        () => jsonResp({ items: [], cursor: null }),
+        () => jsonResp({}, 500),
+      )("list", "u1/a1"),
+    err => err.status === 500,
   );
 
   // 4. Codex: dual 404 memory -> FEATURE_UNAVAILABLE, non-array envs, invalid instruction, bad list/legacy, bad turn, failed recheck
@@ -648,42 +828,68 @@ test("fail-closed list, detail, branch, memory, and account recheck regressions"
   };
   await assert.rejects(
     () => makeCodex(() => jsonResp({ detail: "not found" }, 404))("memory", "u1/a1"),
-    err => err.code === "FEATURE_UNAVAILABLE" && err.status === 404
+    err => err.code === "FEATURE_UNAVAILABLE" && err.status === 404,
   );
   await assert.rejects(
-    () => makeCodex(u => u.pathname.includes("wham/environments") ? jsonResp({ bad: true }) : jsonResp([], 404))("memory", "u1/a1"),
-    /environments schema/
+    () =>
+      makeCodex(u => (u.pathname.includes("wham/environments") ? jsonResp({ bad: true }) : jsonResp([], 404)))(
+        "memory",
+        "u1/a1",
+      ),
+    /environments schema/,
   );
   await assert.rejects(
-    () => makeCodex(u => u.pathname.includes("wham/environments") ? jsonResp([{ id: "e1", instructions: 42 }]) : jsonResp([], 404))("memory", "u1/a1"),
-    /instruction field/
+    () =>
+      makeCodex(u =>
+        u.pathname.includes("wham/environments") ? jsonResp([{ id: "e1", instructions: 42 }]) : jsonResp([], 404),
+      )("memory", "u1/a1"),
+    /instruction field/,
   );
   await assert.rejects(
-    () => makeCodex(u => u.pathname === "/backend-api/wham/tasks/list" ? jsonResp({ items: [{}], cursor: null }) : jsonResp({}, 404))("list", "u1/a1"),
-    /Invalid Codex task list item/
+    () =>
+      makeCodex(u =>
+        u.pathname === "/backend-api/wham/tasks/list" ? jsonResp({ items: [{}], cursor: null }) : jsonResp({}, 404),
+      )("list", "u1/a1"),
+    /Invalid Codex task list item/,
   );
   await assert.rejects(
-    () => makeCodex(u => {
-      if (u.pathname === "/backend-api/wham/tasks/list") return jsonResp({ items: [], cursor: null });
-      if (u.pathname === "/backend-api/codex/tasks") return jsonResp({ bad: true });
-      return jsonResp({}, 404);
-    })("list", "u1/a1"),
-    /legacy Codex task list/
+    () =>
+      makeCodex(u => {
+        if (u.pathname === "/backend-api/wham/tasks/list") return jsonResp({ items: [], cursor: null });
+        if (u.pathname === "/backend-api/codex/tasks") return jsonResp({ bad: true });
+        return jsonResp({}, 404);
+      })("list", "u1/a1"),
+    /legacy Codex task list/,
   );
   await assert.rejects(
     () => makeCodex(() => jsonResp({ id: "wrong", turns: [] }))("read", "u1/a1", "task_1"),
-    /id mismatch/
+    /id mismatch/,
   );
   await assert.rejects(
-    () => makeCodex(() => jsonResp({ id: "task_1", created_at: 1700000000, turns: [{ id: "t1", role: "weird", text: "hi" }] }))("read", "u1/a1", "task_1"),
-    /Unknown Codex turn role/
+    () =>
+      makeCodex(() =>
+        jsonResp({ id: "task_1", created_at: 1700000000, turns: [{ id: "t1", role: "weird", text: "hi" }] }),
+      )("read", "u1/a1", "task_1"),
+    /Unknown Codex turn role/,
   );
   await assert.rejects(
-    () => makeCodex(() => jsonResp({ id: "task_1", created_at: 1700000000, turns: [{ id: "t1", role: "user", content: [{ text: "nested" }] }] }))("read", "u1/a1", "task_1"),
-    /Invalid Codex turn content/
+    () =>
+      makeCodex(() =>
+        jsonResp({
+          id: "task_1",
+          created_at: 1700000000,
+          turns: [{ id: "t1", role: "user", content: [{ text: "nested" }] }],
+        }),
+      )("read", "u1/a1", "task_1"),
+    /Invalid Codex turn content/,
   );
   await assert.rejects(
-    () => makeCodex(u => u.pathname === "/backend-api/wham/tasks/list" ? jsonResp({ items: [], cursor: null }) : jsonResp({}, 404), () => jsonResp({}, 401))("list", "u1/a1"),
-    err => err.status === 401
+    () =>
+      makeCodex(
+        u =>
+          u.pathname === "/backend-api/wham/tasks/list" ? jsonResp({ items: [], cursor: null }) : jsonResp({}, 404),
+        () => jsonResp({}, 401),
+      )("list", "u1/a1"),
+    err => err.status === 401,
   );
 });

@@ -10,11 +10,7 @@ use std::{collections::HashSet, fs, path::Path};
 pub fn allowed_kinds(service: &str) -> Option<&'static [&'static str]> {
     match service {
         "claude" | "claude_duet" => Some(&["instructions", "memory"]),
-        "chatgpt" => Some(&[
-            "saved_memory",
-            "saved_memory_legacy",
-            "custom_instructions",
-        ]),
+        "chatgpt" => Some(&["saved_memory", "saved_memory_legacy", "custom_instructions"]),
         "chatgpt_dots" => Some(&["dot_instructions"]),
         "chatgpt_codex" => Some(&["codex_instructions"]),
         "gemini" => Some(&["saved_info", "memory", "instructions"]),
@@ -57,12 +53,6 @@ pub fn save(root: &Path, service: &str, v: &Value) -> Result<Value> {
 
     let mut store = Store::open_writer(root)?;
     let tx = store.db.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS memory_revision(
- id INTEGER PRIMARY KEY,service TEXT NOT NULL, account TEXT NOT NULL,kind TEXT NOT NULL,
- body TEXT NOT NULL,sha TEXT NOT NULL);
- CREATE INDEX IF NOT EXISTS memory_latest ON memory_revision(service,account,kind,id);",
-    )?;
     let mut changed = 0;
     for (kind, body) in incoming {
         let sha = sha256_hex(body.as_bytes());
@@ -87,6 +77,7 @@ pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {
     )?;
     let mut rows = q.query([])?;
     let mut seen_claude_duet = HashSet::<(String, String, String)>::new();
+    let mut shared = std::collections::HashMap::new();
     let mut text = String::new();
     while let Some(row) = rows.next()? {
         let service: String = row.get(0)?;
@@ -100,6 +91,17 @@ pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {
                 continue;
             }
         }
+        if service == "claude" && kind == "instructions" {
+            shared.insert(account.clone(), format!("{body}\n\n"));
+        }
+        let body = if service == "claude_duet" && kind == "instructions" {
+            shared
+                .get(&account)
+                .and_then(|s| body.strip_prefix(s))
+                .unwrap_or(&body)
+        } else {
+            &body
+        };
         text.push_str(&format!(
             "Service: {service}\nAccount ID: {account}\nType: {kind}\n{body}\n\n"
         ));
@@ -147,7 +149,9 @@ pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Some(rest) = name.strip_prefix("memory-").and_then(|s| s.strip_suffix(".txt"))
+        if let Some(rest) = name
+            .strip_prefix("memory-")
+            .and_then(|s| s.strip_suffix(".txt"))
             && let Ok(n) = rest.parse::<usize>()
             && n > keep
         {

@@ -9,7 +9,12 @@ CREATE TABLE web_sync_run(id INTEGER PRIMARY KEY AUTOINCREMENT, service TEXT NOT
 CREATE TABLE web_sync_item(run INTEGER NOT NULL REFERENCES web_sync_run(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, cid TEXT NOT NULL, descriptor TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run,cid), UNIQUE(run,ordinal));
 PRAGMA user_version=4; COMMIT;";
 
-fn snapshot(db: &rusqlite::Connection, service: &str, account: &str) -> Result<Value> {
+fn snapshot(
+    db: &rusqlite::Connection,
+    service: &str,
+    account: &str,
+    request: &Value,
+) -> Result<Value> {
     let run: Option<(i64, bool)> = db
         .query_row(
             "SELECT id,prepared FROM web_sync_run WHERE service=? AND account=?",
@@ -20,23 +25,27 @@ fn snapshot(db: &rusqlite::Connection, service: &str, account: &str) -> Result<V
     let Some((run, prepared)) = run else {
         return Ok(json!({"ok":true,"run":null}));
     };
-    let total: i64 = db.query_row(
-        "SELECT count(*) FROM web_sync_item WHERE run=?",
+    let (total, done): (i64, i64) = db.query_row(
+        "SELECT count(*),coalesce(sum(done),0) FROM web_sync_item WHERE run=?",
         [run],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut q =
-        db.prepare("SELECT descriptor FROM web_sync_item WHERE run=? AND done=0 ORDER BY ordinal")?;
+    // Extension replies must fit the browser's native-message limit. Manual
+    // callers can still request the entire queue to apply their own filters.
+    let limit = request["batch"].as_i64().unwrap_or(-1);
+    let deferred = serde_json::to_string(&request["deferred"])?;
+    let mut q = db.prepare(
+        "SELECT descriptor FROM web_sync_item WHERE run=? AND done=0
+        AND cid NOT IN (SELECT value FROM json_each(?) WHERE type='text') ORDER BY ordinal LIMIT ?",
+    )?;
     let rows = q
-        .query_map([run], |r| r.get::<_, String>(0))?
+        .query_map(params![run, deferred, limit], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let pending = rows
         .iter()
         .map(|s| serde_json::from_str::<Value>(s))
         .collect::<serde_json::Result<Vec<_>>>()?;
-    Ok(
-        json!({"ok":true,"run":run,"total":total,"done":total-pending.len() as i64,"pending":pending,"prepared":prepared}),
-    )
+    Ok(json!({"ok":true,"run":run,"total":total,"done":done,"pending":pending,"prepared":prepared}))
 }
 
 pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
@@ -44,7 +53,7 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
     let op = field(v, "op")?;
     let mut s = Store::open_writer(root)?;
     if op == "sync-state" {
-        return snapshot(&s.db, service, account);
+        return snapshot(&s.db, service, account, v);
     }
     if op == "sync-start" {
         let items = v["items"].as_array().ok_or("missing inventory")?;
@@ -58,10 +67,10 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
                 (id, json!(id))
             } else {
                 let id = field(item, "id")?;
-                (
-                    id,
-                    json!({"id":id,"title":item["title"].as_str().ok_or("missing title")?}),
-                )
+                (id, {
+                    item["title"].as_str().ok_or("missing title")?;
+                    item.clone()
+                })
             };
             if cid.is_empty()
                 || cid.len() > 512
@@ -73,6 +82,12 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             descriptors.push((cid, serde_json::to_string(&desc)?));
         }
         let tx = s.db.transaction()?;
+        // Reuse only acknowledged items with an explicit provider revision.
+        let previous = {
+            let mut q = tx.prepare("SELECT descriptor FROM web_sync_item i JOIN web_sync_run r ON i.run=r.id WHERE r.service=? AND r.account=? AND i.done=1")?;
+            q.query_map(params![service, account], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?
+        };
         tx.execute(
             "DELETE FROM web_sync_run WHERE service=? AND account=?",
             params![service, account],
@@ -84,12 +99,19 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
         let run = tx.last_insert_rowid();
         for (i, (cid, desc)) in descriptors.iter().enumerate() {
             tx.execute(
-                "INSERT INTO web_sync_item(run,ordinal,cid,descriptor) VALUES(?,?,?,?)",
-                params![run, i as i64, cid, desc],
+                "INSERT INTO web_sync_item(run,ordinal,cid,descriptor,done) VALUES(?,?,?,?,?)",
+                params![
+                    run,
+                    i as i64,
+                    cid,
+                    desc,
+                    previous.contains(desc)
+                        && items[i]["revision"].as_str().is_some_and(|s| !s.is_empty())
+                ],
             )?;
         }
         tx.commit()?;
-        return snapshot(&s.db, service, account);
+        return snapshot(&s.db, service, account, v);
     }
     let run = v["run"].as_i64().ok_or("missing run")?;
     if s.db
@@ -129,7 +151,10 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
         )? {
             return Err("unfinished run".into());
         }
+        let _ =
+            crate::files::cleanup_stale_incoming(root, std::time::Duration::from_secs(24 * 3600));
         let built = crate::build::run(&mut s)?;
+        s.backup()?;
         let documents = crate::pack::run(&s)?;
         s.db.execute("UPDATE web_sync_run SET prepared=1 WHERE id=?", [run])?;
         s.backup()?;
@@ -165,6 +190,26 @@ mod tests {
         assert!(call("sync-start", "a", json!({"items":["x","x"]})).is_err());
         call("sync-start", "a", json!({"items":["x"]})).unwrap();
         assert!(call("sync-ack", "a", json!({"run":run,"id":"b","empty":true})).is_err());
+        let inventory =
+            |rev: &str| json!({"items":[{"id":"c","title":"Chat","revision":rev},"unversioned"]});
+        let first = call("sync-start", "a", inventory("1")).unwrap();
+        let page = call("sync-state", "a", json!({"batch":1,"deferred":["c"]})).unwrap();
+        assert_eq!(page["pending"], json!(["unversioned"]));
+        assert_eq!(page["done"], 0);
+        for id in ["c", "unversioned"] {
+            call(
+                "sync-ack",
+                "a",
+                json!({"run":first["run"],"id":id,"empty":true}),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            call("sync-start", "a", inventory("1")).unwrap()["pending"],
+            json!(["unversioned"])
+        );
+        assert_eq!(call("sync-start", "b", inventory("1")).unwrap()["done"], 0);
+        assert_eq!(call("sync-start", "a", inventory("2")).unwrap()["done"], 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

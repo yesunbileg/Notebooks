@@ -253,24 +253,80 @@ fn cross_account_file_dedup_and_receipt_integrity() {
     let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     for (acct, nref) in [("accA", "ref-a"), ("accB", "ref-b")] {
         assert_eq!(
-            send(json!({"version":1,"service":"claude","account":acct,"id":"c","title":"t","messages":[{"id":"m","at":1000,"role":"user","text":"hi"}] }))["new"],
+            send(
+                json!({"version":1,"service":"claude","account":acct,"id":"c","title":"t","messages":[{"id":"m","at":1000,"role":"user","text":"hi"}] })
+            )["new"],
             1
         );
         assert_eq!(
-            send(json!({"version":1,"service":"claude","account":acct,"id":"c","op":"file","mid":"m","native_ref":nref,"at":1000,"name":"doc.txt","data":"YWJj","size":3,"sha":sha}))["linked"],
+            send(
+                json!({"version":1,"service":"claude","account":acct,"id":"c","op":"file","mid":"m","native_ref":nref,"at":1000,"name":"doc.txt","data":"YWJj","size":3,"sha":sha})
+            )["linked"],
             1
         );
     }
     assert_eq!(fs::read_dir(root.join("Files/1970-01")).unwrap().count(), 1);
-    let rc_a = send(json!({"version":1,"service":"claude","account":"accA","id":"c","op":"file-receipts","refs":[{"native_ref":"ref-a","mid":"m","name":"doc.txt","size":3,"at":1000},{"native_ref":"ref-b","mid":"m","name":"doc.txt","size":3,"at":1000}]}));
+    let rc_a = send(
+        json!({"version":1,"service":"claude","account":"accA","id":"c","op":"file-receipts","refs":[{"native_ref":"ref-a","mid":"m","name":"doc.txt","size":3,"at":1000},{"native_ref":"ref-b","mid":"m","name":"doc.txt","size":3,"at":1000}]}),
+    );
     assert_eq!(rc_a["verified"].as_array().unwrap().len(), 1);
     assert_eq!(rc_a["verified"][0]["native_ref"], "ref-a");
     assert_eq!(rc_a["pending"], json!([1]));
 
     let disk = root.join("Files/1970-01/01-08-00_doc_ba7816bf8f01.txt");
     fs::write(&disk, b"xyz").unwrap();
-    let rc_corrupt = send(json!({"version":1,"service":"claude","account":"accA","id":"c","op":"file-receipts","refs":[{"native_ref":"ref-a","mid":"m","name":"doc.txt","size":3,"at":1000}]}));
+    let rc_corrupt = send(
+        json!({"version":1,"service":"claude","account":"accA","id":"c","op":"file-receipts","refs":[{"native_ref":"ref-a","mid":"m","name":"doc.txt","size":3,"at":1000}]}),
+    );
     assert_eq!(rc_corrupt["verified"].as_array().unwrap().len(), 0);
     assert_eq!(rc_corrupt["pending"], json!([0]));
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn persistent_native_loop_handles_multiple_frames_in_one_process() {
+    use std::io::Read;
+    let root = std::env::temp_dir().join(format!("nb-native-loop-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_notebooks"))
+            .env("NOTEBOOKS_HOME", &root)
+            .arg("setup")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_notebooks"))
+        .env("NOTEBOOKS_HOME", &root)
+        .arg("native")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut rpc = |v: Value| {
+        let data = serde_json::to_vec(&v).unwrap();
+        stdin.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
+        stdin.write_all(&data).unwrap();
+        stdin.flush().unwrap();
+        let mut len = [0u8; 4];
+        stdout.read_exact(&mut len).unwrap();
+        let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+        stdout.read_exact(&mut buf).unwrap();
+        serde_json::from_slice::<Value>(&buf).unwrap()
+    };
+    let r1 = rpc(
+        json!({"version":1,"service":"claude","account":"a","id":"c1","title":"t1","messages":[{"id":"m1","at":1000,"role":"user","text":"one"}]}),
+    );
+    let r2 = rpc(
+        json!({"version":1,"service":"claude","account":"a","id":"c2","title":"t2","messages":[{"id":"m2","at":2000,"role":"user","text":"two"}]}),
+    );
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(r1["new"], 1);
+    assert_eq!(r2["new"], 1);
+    let _ = fs::remove_dir_all(&root);
 }

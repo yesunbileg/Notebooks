@@ -299,3 +299,32 @@ fn metadata_is_separate_and_agy_backup_is_incremental() {
     );
     assert_eq!(fs::read_dir(s.0.join("Memory/Files")).unwrap().count(), 0);
 }
+
+#[test]
+fn lost_rollout_does_not_duplicate_prompts_with_truncated_timestamps() {
+    let sandbox = Sandbox::new("fallback");
+    let codex = sandbox.0.join("codex");
+    let source = codex.join("sessions/2026/a.jsonl");
+    append(&source, META);
+    append(&source, &message("user", "first").replace(".000Z", ".123Z"));
+    let db = rusqlite::Connection::open(codex.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT, title TEXT);
+        INSERT INTO threads VALUES('s1','test');",
+    )
+    .unwrap();
+    assert!(sandbox.run("setup").0);
+    assert!(sandbox.run("sync").1.contains("New: 1"));
+    fs::remove_file(source).unwrap();
+    append(
+        &codex.join("history.jsonl"),
+        concat!(
+            "{\"session_id\":\"s1\",\"ts\":1798361940,\"text\":\"first\"}\n",
+            "{\"session_id\":\"s1\",\"ts\":1798361941,\"text\":\"second\"}\n"
+        ),
+    );
+    for _ in 0..2 {
+        assert!(sandbox.run("sync").0);
+        assert!(sandbox.run("status").1.contains("Messages: 2\n"));
+    }
+}

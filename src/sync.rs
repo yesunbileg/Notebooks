@@ -65,17 +65,79 @@ fn keep_raw(dir: &Path, name: &str, raw: &[u8]) -> Result<()> {
         return Ok(());
     }
     let target = dir.join(name);
-    match fs::read(&target) {
-        Ok(old) if old == raw => return Ok(()),
-        Ok(old) if !raw.starts_with(&old) => {
-            let kept = format!("{name}.{}", &sha256_hex(&old)[..12]);
-            write_atomic(&dir.join(kept), &old)?;
+    let existing_len = match fs::metadata(&target) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return write_atomic(&target, raw);
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
+    };
+    if existing_len == raw.len() as u64 {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut f = fs::File::open(&target)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if hasher.finalize().as_slice() == Sha256::digest(raw).as_slice() {
+            return Ok(());
+        }
+    }
+    let old = fs::read(&target)?;
+    if old == raw {
+        return Ok(());
+    }
+    if !raw.starts_with(&old) {
+        let kept = format!("{name}.{}", &sha256_hex(&old)[..12]);
+        write_atomic(&dir.join(kept), &old)?;
     }
     write_atomic(&target, raw)
+}
+
+fn snapshot_name(roots: &[PathBuf], path: &Path) -> String {
+    for (idx, base) in roots.iter().enumerate() {
+        if let Ok(rel) = path.strip_prefix(base) {
+            let rel_s = rel.to_string_lossy().replace(['/', '\\'], "__");
+            let tag = match idx {
+                0 => "sessions",
+                1 => "archived",
+                2 => "backups",
+                _ => "recovery",
+            };
+            return format!("{tag}__{rel_s}");
+        }
+    }
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn extract_uuids(text: &str, out: &mut HashSet<String>) {
+    let bytes = text.as_bytes();
+    if bytes.len() < 36 {
+        return;
+    }
+    for i in 0..=bytes.len() - 36 {
+        let s = &bytes[i..i + 36];
+        if s[8] == b'-'
+            && s[13] == b'-'
+            && s[18] == b'-'
+            && s[23] == b'-'
+            && s.iter()
+                .enumerate()
+                .all(|(j, b)| matches!(j, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+            && let Ok(uuid) = std::str::from_utf8(s)
+        {
+            out.insert(uuid.to_owned());
+        }
+    }
 }
 
 fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
@@ -84,26 +146,30 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     private_dir(&raw_dir)?;
     let mut files = Vec::new();
     let state = dir_from("XDG_STATE_HOME", ".local/state")?;
-    for dir in [
+    let roots = [
         home.join("sessions"),
         home.join("archived_sessions"),
         home.join("backups"),
         state.join("codex-recovery"),
-    ] {
-        rollout_files(&dir, &mut files)?;
+    ];
+    for dir in &roots {
+        rollout_files(dir, &mut files)?;
     }
     files.sort();
 
     // A thread may be spread over several files, so gather before saving.
     let mut found: BTreeMap<String, Conversation> = BTreeMap::new();
-    let mut names = Vec::new();
+    let mut names = Vec::with_capacity(files.len());
+    let mut name_uuids = HashSet::new();
     for path in files {
         let what = path.display().to_string();
+        let snap = snapshot_name(&roots, &path);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let read = fs::read(&path).map_err(Into::into).and_then(|bytes| {
-            keep_raw(&raw_dir, &name, &bytes)?;
+            keep_raw(&raw_dir, &snap, &bytes)?;
             codex::parse(&codex::decode(&path, &bytes)?)
         });
+        extract_uuids(&name, &mut name_uuids);
         names.push(name.into_owned());
         match read {
             Ok(Some(part)) => match found.get_mut(&part.id) {
@@ -117,12 +183,32 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
         }
     }
 
-    let titles = codex::threads(&home)?;
+    let titles = codex::threads(&home).unwrap_or_else(|e| {
+        report.fail("Codex thread index", e);
+        Default::default()
+    });
     let missing: HashSet<&String> = titles
         .keys()
-        .filter(|id| !names.iter().any(|name| name.contains(id.as_str())))
+        .filter(|id| {
+            if found.contains_key(id.as_str()) {
+                return false;
+            }
+            if id.len() == 36
+                && id.as_bytes()[8] == b'-'
+                && id.as_bytes()[13] == b'-'
+                && id.as_bytes()[18] == b'-'
+                && id.as_bytes()[23] == b'-'
+            {
+                !name_uuids.contains(id.as_str())
+            } else {
+                !names.iter().any(|name| name.contains(id.as_str()))
+            }
+        })
         .collect();
-    for (id, parsed) in codex::history(&home, &missing)? {
+    for (id, parsed) in codex::history(&home, &missing).unwrap_or_else(|e| {
+        report.fail("Codex history", e);
+        Vec::new()
+    }) {
         match parsed {
             Ok(Some(conversation)) => {
                 found.insert(id, conversation);
@@ -144,7 +230,31 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
             recovered.len()
         );
     }
-    found.extend(recovered.into_iter().map(|c| (c.id.clone(), c)));
+    // history.jsonl truncates rollout timestamps to seconds. Match occurrences
+    // against the archive without hiding additional prompts in a lost thread.
+    for mut c in recovered {
+        let mut existing = std::collections::HashMap::new();
+        let mut q = store.db.prepare_cached("SELECT m.at_ms/1000,m.text,count(*) FROM message m JOIN conversation c ON c.id=m.conversation_id WHERE c.service='codex' AND c.account='local' AND c.native_id=? AND m.role='USER' GROUP BY m.at_ms/1000,m.text")?;
+        let mut rows = q.query([&c.id])?;
+        while let Some(row) = rows.next()? {
+            existing.insert(
+                (row.get::<_, i64>(0)?, row.get::<_, String>(1)?),
+                row.get::<_, usize>(2)?,
+            );
+        }
+        c.messages.retain(|m| {
+            if let Some(n) = existing.get_mut(&(m.at_ms / 1000, m.text.clone()))
+                && *n > 0
+            {
+                *n -= 1;
+                return false;
+            }
+            true
+        });
+        if !c.messages.is_empty() {
+            found.insert(c.id.clone(), c);
+        }
+    }
     if empty > 0 {
         println!("Codex threads with no stored messages: {empty}");
     }
@@ -172,10 +282,13 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
     }
     if let Some(paths) = env::var_os("AGY_BACKUP_ROOTS") {
         for path in env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
-            find_brains(&path, &mut roots)?;
+            if let Err(e) = find_brains(&path, &mut roots) {
+                report.fail(&path.display().to_string(), e);
+            }
         }
     }
     let raw_dir = store.root.join(".data/raw/agy-local");
+    let live_brain = home.join("brain");
     private_dir(&raw_dir)?;
     let mut seen = HashSet::new();
     for brain in roots {
@@ -200,7 +313,7 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
             let parsed = fs::read_to_string(&path)
                 .map_err(Into::into)
                 .and_then(|raw| {
-                    let name = if path.starts_with(home.join("brain")) {
+                    let name = if path.starts_with(&live_brain) {
                         format!("{id}.jsonl")
                     } else {
                         format!("{id}.{}.jsonl", &sha256_hex(raw.as_bytes())[..12])

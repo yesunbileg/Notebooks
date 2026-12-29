@@ -8,16 +8,6 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn ensure_tables(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS google_account(slot INTEGER PRIMARY KEY CHECK(slot=1),account TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS google_doc(sha TEXT PRIMARY KEY,document_id TEXT UNIQUE NOT NULL,verified INTEGER NOT NULL DEFAULT 0,revision INTEGER) WITHOUT ROWID;
- CREATE TABLE IF NOT EXISTS google_notebook_source(sha TEXT NOT NULL,notebook_id TEXT NOT NULL,source_id TEXT NOT NULL,verified INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(sha,notebook_id)) WITHOUT ROWID;
- CREATE TABLE IF NOT EXISTS google_summ_rollover(old_notebook_id TEXT PRIMARY KEY,new_notebook_id TEXT NOT NULL,old_title TEXT NOT NULL,coverage_sha TEXT NOT NULL,source_count INTEGER NOT NULL,parts_json TEXT NOT NULL,verified INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;",
-    )?;
-    Ok(())
-}
-
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control)
 }
@@ -33,13 +23,21 @@ fn valid_doc_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
+/// Unfinished chats are left out of the build, so they do not block the finished ones.
 fn check_archive_ready(s: &Store) -> Result<()> {
-    if s.db.query_row("SELECT EXISTS(SELECT 1 FROM web_sync_item WHERE done=0) OR EXISTS(SELECT 1 FROM message WHERE part IS NULL) OR EXISTS(SELECT 1 FROM file_link WHERE part IS NULL)",[],|r|r.get::<_,bool>(0))? {
+    if s.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation c
+             WHERE (EXISTS(SELECT 1 FROM message WHERE conversation_id=c.id AND part IS NULL)
+                 OR EXISTS(SELECT 1 FROM file_link WHERE cid=c.id AND part IS NULL))
+             AND NOT EXISTS(SELECT 1 FROM web_sync_run r JOIN web_sync_item i ON i.run=r.id
+                 WHERE r.service=c.service AND r.account=c.account AND i.cid=c.native_id AND i.done=0))",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
         return Err("archive not fully prepared".into());
     }
     Ok(())
 }
-
 fn verify_pack_file(dir: &Path, hash: &str) -> Result<String> {
     if !valid_hash(hash) {
         return Err("invalid hash".into());
@@ -95,28 +93,16 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
     if op == "google-preflight" {
         check_archive_ready(&s)?;
         let tx = s.db.transaction()?;
-        let has_acct_table: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='google_account')",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_acct_table {
-            let bound: Option<String> = tx
-                .query_row("SELECT account FROM google_account WHERE slot=1", [], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(ref b) = bound
-                && b != account
-            {
-                return Err("Google account mismatch".into());
-            }
+        let bound: Option<String> = tx
+            .query_row("SELECT account FROM google_account WHERE slot=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(ref b) = bound
+            && b != account
+        {
+            return Err("Google account mismatch".into());
         }
-        let has_doc_table: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='google_doc')",
-            [],
-            |r| r.get(0),
-        )?;
         let dir = root.join(".data/packs");
         let m: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
         if m["version"] != 1 {
@@ -149,19 +135,25 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
                 if !valid_doc_id(doc_id) {
                     return Err("invalid document ID".into());
                 }
-                if has_doc_table {
-                    let prior_doc: Option<String> = tx
-                        .query_row("SELECT document_id FROM google_doc WHERE sha=?", [sha], |r| r.get(0))
-                        .optional()?;
-                    if prior_doc.as_deref().is_some_and(|old| old != doc_id) {
-                        return Err("pack already bound".into());
-                    }
-                    let prior_sha: Option<String> = tx
-                        .query_row("SELECT sha FROM google_doc WHERE document_id=?", [doc_id], |r| r.get(0))
-                        .optional()?;
-                    if prior_sha.as_deref().is_some_and(|old| old != sha) {
-                        return Err("document already bound to another pack".into());
-                    }
+                let prior_doc: Option<String> = tx
+                    .query_row(
+                        "SELECT document_id FROM google_doc WHERE sha=?",
+                        [sha],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if prior_doc.as_deref().is_some_and(|old| old != doc_id) {
+                    return Err("pack already bound".into());
+                }
+                let prior_sha: Option<String> = tx
+                    .query_row(
+                        "SELECT sha FROM google_doc WHERE document_id=?",
+                        [doc_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if prior_sha.as_deref().is_some_and(|old| old != sha) {
+                    return Err("document already bound to another pack".into());
                 }
             }
         } else {
@@ -177,7 +169,6 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
 
     if op == "google-receipts" {
         let tx = s.db.transaction()?;
-        ensure_tables(&tx)?;
         let bound: Option<String> = tx
             .query_row("SELECT account FROM google_account WHERE slot=1", [], |r| {
                 r.get(0)
@@ -206,9 +197,8 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
         }
         let mut sources = serde_json::Map::new();
         {
-            let mut q = tx.prepare(
-                "SELECT sha,notebook_id,source_id,verified FROM google_notebook_source",
-            )?;
+            let mut q = tx
+                .prepare("SELECT sha,notebook_id,source_id,verified FROM google_notebook_source")?;
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
                 let sha: String = r.get(0)?;
@@ -248,7 +238,9 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             }
         }
         tx.commit()?;
-        return Ok(json!({"ok":true,"account":account,"docs":docs,"sources":sources,"rollovers":rollovers}));
+        return Ok(
+            json!({"ok":true,"account":account,"docs":docs,"sources":sources,"rollovers":rollovers}),
+        );
     }
 
     if op == "google-rollover-verified" {
@@ -256,8 +248,14 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
         let new_nb = field(v, "new_notebook_id")?;
         let old_title = field(v, "old_title")?;
         let coverage_sha = field(v, "coverage_sha")?;
-        let source_count = v["source_count"].as_i64().filter(|n| *n > 0).ok_or("invalid source_count")?;
-        let parts = v["parts"].as_array().filter(|a| !a.is_empty()).ok_or("missing parts")?;
+        let source_count = v["source_count"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid source_count")?;
+        let parts = v["parts"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or("missing parts")?;
         if !valid_id(old_nb) || !valid_id(new_nb) || old_nb == new_nb || !valid_hash(coverage_sha) {
             return Err("invalid rollover receipt".into());
         }
@@ -270,7 +268,6 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             }
         }
         let tx = s.db.transaction()?;
-        ensure_tables(&tx)?;
         tx.execute(
             "INSERT INTO google_account VALUES(1,?) ON CONFLICT DO NOTHING",
             [account],
@@ -301,7 +298,9 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             params![old_nb, new_nb, old_title, coverage_sha, source_count, serde_json::to_string(parts)?],
         )?;
         tx.commit()?;
-        return Ok(json!({"ok":true,"verified":true,"old_notebook_id":old_nb,"new_notebook_id":new_nb}));
+        return Ok(
+            json!({"ok":true,"verified":true,"old_notebook_id":old_nb,"new_notebook_id":new_nb}),
+        );
     }
 
     if op == "google-source-compacted" {
@@ -315,7 +314,6 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             .filter(|a| !a.is_empty())
             .ok_or("missing old_source_ids")?;
         let tx = s.db.transaction()?;
-        ensure_tables(&tx)?;
         let bound: String =
             tx.query_row("SELECT account FROM google_account WHERE slot=1", [], |r| {
                 r.get(0)
@@ -335,7 +333,9 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             )?;
         }
         tx.commit()?;
-        return Ok(json!({"ok":true,"updated":updated,"notebook_id":notebook_id,"new_source_id":new_source_id}));
+        return Ok(
+            json!({"ok":true,"updated":updated,"notebook_id":notebook_id,"new_source_id":new_source_id}),
+        );
     }
 
     let hash = field(v, "sha256")?;
@@ -346,7 +346,6 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             return Err("invalid source receipt".into());
         }
         let tx = s.db.transaction()?;
-        ensure_tables(&tx)?;
         let bound: String =
             tx.query_row("SELECT account FROM google_account WHERE slot=1", [], |r| {
                 r.get(0)
@@ -360,7 +359,9 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             params![hash, notebook_id, source_id],
         )?;
         tx.commit()?;
-        return Ok(json!({"ok":true,"verified":true,"notebook_id":notebook_id,"source_id":source_id}));
+        return Ok(
+            json!({"ok":true,"verified":true,"notebook_id":notebook_id,"source_id":source_id}),
+        );
     }
 
     let id = field(v, "document_id")?;
@@ -370,7 +371,6 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
     check_archive_ready(&s)?;
     let text = load_pack(root, hash)?;
     let tx = s.db.transaction()?;
-    ensure_tables(&tx)?;
     tx.execute(
         "INSERT INTO google_account VALUES(1,?) ON CONFLICT DO NOTHING",
         [account],
@@ -450,7 +450,10 @@ mod tests {
         std::fs::write(d.join(format!("{hash2}.txt")), text2).unwrap();
         std::fs::write(
             d.join("manifest.json"),
-            serde_json::to_vec(&json!({"version":1,"documents":[{"sha256":hash},{"sha256":hash2}]})).unwrap(),
+            serde_json::to_vec(
+                &json!({"version":1,"documents":[{"sha256":hash},{"sha256":hash2}]}),
+            )
+            .unwrap(),
         )
         .unwrap();
         let acct = "123456789012345678901";
@@ -489,13 +492,25 @@ mod tests {
         assert_eq!(ro["verified"], true);
 
         let receipts = handle(&root, &json!({"op":"google-receipts","account":acct})).unwrap();
-        assert_eq!(receipts["sources"]["nb-1:".to_owned() + &hash]["source_id"], "src-merged");
-        assert_eq!(receipts["sources"]["nb-1:".to_owned() + &hash2]["source_id"], "src-merged");
+        assert_eq!(
+            receipts["sources"]["nb-1:".to_owned() + &hash]["source_id"],
+            "src-merged"
+        );
+        assert_eq!(
+            receipts["sources"]["nb-1:".to_owned() + &hash2]["source_id"],
+            "src-merged"
+        );
         assert_eq!(receipts["rollovers"]["nb-1"]["new_notebook_id"], "nb-2");
         assert_eq!(receipts["rollovers"]["nb-1"]["verified"], true);
 
         // Wrong account rejected
-        assert!(handle(&root, &json!({"op":"google-receipts","account":"123456789012345678900"})).is_err());
+        assert!(
+            handle(
+                &root,
+                &json!({"op":"google-receipts","account":"123456789012345678900"})
+            )
+            .is_err()
+        );
         // Same old_nb == new_nb rejected
         assert!(handle(&root, &json!({"op":"google-rollover-verified","account":acct,"old_notebook_id":"nb-1","new_notebook_id":"nb-1","old_title":"Old","coverage_sha":cov_sha,"source_count":1,"parts":[{"title":"T","sourceId":"s","sha256":cov_sha}]})).is_err());
         // Incomplete rollover part entry rejected
@@ -526,22 +541,23 @@ mod tests {
         )
         .unwrap();
 
-        // Incomplete web_sync_item blocks preflight without creating google_account/google_doc rows
-        s.db.execute(
-            "INSERT INTO web_sync_run(service,account,prepared) VALUES('claude','a',1)",
-            [],
-        )
-        .unwrap();
-        let run_id = s.db.last_insert_rowid();
-        s.db.execute(
-            "INSERT INTO web_sync_item(run,ordinal,cid,descriptor,done) VALUES(?1,0,'c1','{}',0)",
-            [run_id],
+        // An unbuilt message blocks preflight without creating google_account/google_doc rows.
+        s.db.execute_batch(
+            "INSERT INTO conversation(service,account,native_id,title) VALUES('claude','a','c1','t');
+             INSERT INTO message(conversation_id,native_id,revision,seq,role,at_ms,text,sha256)
+             VALUES(1,'m1',1,0,'USER',0,'x','x');",
         )
         .unwrap();
         drop(s);
         assert!(handle(&root, &json!({"op":"google-preflight","account":acct})).is_err());
+
+        // The same message in a chat that is still being fetched does not block.
         let s = Store::open_writer(&root).unwrap();
-        s.db.execute("UPDATE web_sync_item SET done=1", []).unwrap();
+        s.db.execute_batch(
+            "INSERT INTO web_sync_run(id,service,account) VALUES(1,'claude','a');
+             INSERT INTO web_sync_item(run,ordinal,cid,descriptor) VALUES(1,0,'c1','{}');",
+        )
+        .unwrap();
         drop(s);
 
         // Ready archive passes preflight (read-only)
@@ -550,15 +566,20 @@ mod tests {
         assert_eq!(ok["checked"], 1);
 
         // Tampered pack fails preflight
-        std::fs::write(d.join(format!("{hash}.txt")), "tampered
-").unwrap();
+        std::fs::write(
+            d.join(format!("{hash}.txt")),
+            "tampered
+",
+        )
+        .unwrap();
         assert!(handle(&root, &json!({"op":"google-preflight","account":acct})).is_err());
         std::fs::write(d.join(format!("{hash}.txt")), text).unwrap();
 
         // Duplicate manifest entry fails preflight
         std::fs::write(
             d.join("manifest.json"),
-            serde_json::to_vec(&json!({"version":1,"documents":[{"sha256":hash},{"sha256":hash}]})).unwrap(),
+            serde_json::to_vec(&json!({"version":1,"documents":[{"sha256":hash},{"sha256":hash}]}))
+                .unwrap(),
         )
         .unwrap();
         assert!(handle(&root, &json!({"op":"google-preflight","account":acct})).is_err());

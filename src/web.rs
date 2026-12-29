@@ -79,23 +79,71 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
                 .filter(|n| (0..=253402300799999).contains(n))
                 .ok_or("invalid time")?
         };
+        let mut text = row["text"]
+            .as_str()
+            .filter(|s| !s.is_empty() || row["hasFile"] == true)
+            .ok_or("missing text")?
+            .to_owned();
+        if let Some(meta) = row["fileMeta"].as_array().filter(|m| !m.is_empty()) {
+            text.push_str("\nAttachment metadata: ");
+            text.push_str(&serde_json::to_string(meta)?);
+        }
         messages.push(Message {
             id: mid.into(),
             role,
             at_ms,
             model: row["model"].as_str().map(str::to_owned),
             effort: row["effort"].as_str().map(str::to_owned),
-            text: row["text"]
-                .as_str()
-                .filter(|s| !s.is_empty() || row["hasFile"] == true)
-                .ok_or("missing text")?
-                .into(),
+            text,
         });
     }
     if messages.is_empty() {
         return Err("empty conversation".into());
     }
     let mut store = Store::open_writer(root)?;
+    // Older AI Studio imports used positional ch_N keys. Reuse matching
+    // archive identities without renaming rows or changing published parts.
+    let mut aliases = std::collections::HashMap::new();
+    if service == "ai_studio" {
+        let mut q = store.db.prepare("SELECT m.native_id,m.role,m.text FROM message m JOIN conversation c ON m.conversation_id=c.id
+          WHERE c.service='ai_studio' AND c.account=? AND c.native_id=? AND m.native_id GLOB 'ch_[0-9]*'
+          AND substr(m.native_id,4) NOT GLOB '*[^0-9]*'
+          AND m.revision=(SELECT max(revision) FROM message WHERE conversation_id=c.id AND native_id=m.native_id)
+          ORDER BY m.seq DESC")?;
+        let mut legacy = std::collections::HashMap::<_, Vec<String>>::new();
+        let mut rows = q.query([account, id])?;
+        while let Some(row) = rows.next()? {
+            legacy
+                .entry((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?
+                        .split("\nAttachment metadata: ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ))
+                .or_default()
+                .push(row.get(0)?);
+        }
+        if !legacy.is_empty() {
+            for m in &mut messages {
+                let key = (
+                    m.role.as_str().to_owned(),
+                    m.text
+                        .split("\nAttachment metadata: ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                if let Some(old) = legacy.get_mut(&key).and_then(Vec::pop)
+                    && !seen.contains(old.as_str())
+                {
+                    aliases.insert(m.id.clone(), old.clone());
+                    m.id = old;
+                }
+            }
+        }
+    }
     let conversation = Conversation {
         service,
         account: account.into(),
@@ -103,36 +151,53 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
         title: v["title"].as_str().ok_or("invalid title")?.into(),
         messages,
     };
-    let counts = store.save(&conversation)?;
+    let (cid, counts) = store.save_with_id(&conversation)?;
     let tx = store.db.transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS branch_edge(conversation_id INTEGER NOT NULL REFERENCES conversation(id),child TEXT NOT NULL,parent TEXT,PRIMARY KEY(conversation_id,child)) WITHOUT ROWID")?;
-    for row in v["messages"].as_array().ok_or("missing messages")? {
-        tx.execute("INSERT OR REPLACE INTO branch_edge SELECT id,?,? FROM conversation WHERE service=? AND account=? AND native_id=?",rusqlite::params![field(row,"id")?,row["parent"].as_str(),service,account,id])?;
+    {
+        let mut insert_edge = tx.prepare_cached(
+            "INSERT OR REPLACE INTO branch_edge(conversation_id,child,parent) VALUES(?,?,?)",
+        )?;
+        for row in v["messages"].as_array().ok_or("missing messages")? {
+            insert_edge.execute(rusqlite::params![
+                cid,
+                aliases
+                    .get(field(row, "id")?)
+                    .map_or(field(row, "id")?, String::as_str),
+                row["parent"]
+                    .as_str()
+                    .map(|p| aliases.get(p).map_or(p, String::as_str))
+            ])?;
+        }
     }
     tx.commit()?;
     Ok(json!({"ok":true,"new":counts.new,"changed":counts.changed,"skipped":counts.skipped}))
 }
 pub fn native(root: &std::path::Path) -> Result<()> {
     let mut input = std::io::stdin().lock();
-    let mut len = [0; 4];
-    input.read_exact(&mut len)?;
-    let size = u32::from_le_bytes(len) as usize;
-    if size > 32 * 1024 * 1024 {
-        return Err("frame too large".into());
-    }
-    let mut data = vec![0; size];
-    input.read_exact(&mut data)?;
-    let result = match serde_json::from_slice::<Value>(&data) {
-        Ok(v) => match import(root, &v) {
-            Ok(ok) => ok,
-            Err(e) => json!({"ok":false,"error":e.to_string()}),
-        },
-        Err(e) => json!({"ok":false,"error":e.to_string()}),
-    };
-    let bytes = serde_json::to_vec(&result)?;
     let mut out = std::io::stdout().lock();
-    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    out.write_all(&bytes)?;
-    out.flush()?;
-    Ok(())
+    let mut len = [0; 4];
+    loop {
+        match input.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let size = u32::from_le_bytes(len) as usize;
+        if size > 32 * 1024 * 1024 {
+            return Err("frame too large".into());
+        }
+        let mut data = vec![0; size];
+        input.read_exact(&mut data)?;
+        let result = match serde_json::from_slice::<Value>(&data) {
+            Ok(v) => match import(root, &v) {
+                Ok(ok) => ok,
+                Err(e) => json!({"ok":false,"error":e.to_string()}),
+            },
+            Err(e) => json!({"ok":false,"error":e.to_string()}),
+        };
+        let bytes = serde_json::to_vec(&result)?;
+        out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        out.write_all(&bytes)?;
+        out.flush()?;
+    }
 }

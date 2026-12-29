@@ -21,8 +21,18 @@ async function chatgpt_codex(operation, expected, id) {
     return err;
   };
 
-  const sessionRes = await fetch("/api/auth/session", { cache: "no-store", redirect: "error" });
-  if (!sessionRes.ok) throw httpError(sessionRes.status, sessionRes.headers.get("retry-after"), "Codex session unavailable");
+  const FETCH_TIMEOUT_MS = 30000;
+  const timeoutOpt = () =>
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+      : {};
+  const sessionRes = await fetch("/api/auth/session", {
+    cache: "no-store",
+    redirect: "error",
+    ...timeoutOpt(),
+  });
+  if (!sessionRes.ok)
+    throw httpError(sessionRes.status, sessionRes.headers.get("retry-after"), "Codex session unavailable");
   const session = await sessionRes.json();
   assert(typeof session?.accessToken === "string" && session.accessToken.length > 0, "Signed out");
 
@@ -32,7 +42,12 @@ async function chatgpt_codex(operation, expected, id) {
   if (sessionAccountId) baseHeaders["ChatGPT-Account-Id"] = sessionAccountId;
 
   const get = async (url, allowStatuses = []) => {
-    const r = await fetch(url, { headers: baseHeaders, cache: "no-store", redirect: "error" });
+    const r = await fetch(url, {
+      headers: baseHeaders,
+      cache: "no-store",
+      redirect: "error",
+      ...timeoutOpt(),
+    });
     if (allowStatuses.includes(r.status)) return { __status: r.status };
     if (!r.ok) {
       const e = httpError(r.status, r.headers.get("retry-after"));
@@ -46,11 +61,15 @@ async function chatgpt_codex(operation, expected, id) {
   // Verified live: /backend-api/wham/accounts/check returns {account_ordering, accounts, default_account_id}.
   const acctCheck = await get("/backend-api/wham/accounts/check");
   assert(acctCheck && Array.isArray(acctCheck.accounts), "Missing Codex account check array");
-  const matchedAcct = sessionAccountId ? acctCheck.accounts.find(a => a && a.id === sessionAccountId && a.is_deactivated !== true) : null;
+  const matchedAcct = sessionAccountId
+    ? acctCheck.accounts.find(a => a && a.id === sessionAccountId && a.is_deactivated !== true)
+    : null;
   const activeAccountId =
     (matchedAcct ? matchedAcct.id : "") ||
     (typeof acctCheck.default_account_id === "string" ? acctCheck.default_account_id : "") ||
-    (Array.isArray(acctCheck.account_ordering) && typeof acctCheck.account_ordering[0] === "string" ? acctCheck.account_ordering[0] : "");
+    (Array.isArray(acctCheck.account_ordering) && typeof acctCheck.account_ordering[0] === "string"
+      ? acctCheck.account_ordering[0]
+      : "");
   assert(activeAccountId.length > 0, "Unable to determine Codex account ID");
   if (!baseHeaders["ChatGPT-Account-Id"]) baseHeaders["ChatGPT-Account-Id"] = activeAccountId;
 
@@ -63,7 +82,11 @@ async function chatgpt_codex(operation, expected, id) {
   assert(key === expected, "Account mismatch");
 
   const recheckAccount = async () => {
-    const r2 = await fetch("/api/auth/session", { cache: "no-store", redirect: "error" });
+    const r2 = await fetch("/api/auth/session", {
+      cache: "no-store",
+      redirect: "error",
+      ...timeoutOpt(),
+    });
     if (!r2.ok) throw httpError(r2.status, r2.headers.get("retry-after"), "Codex session unavailable");
     assert(r2.headers.get("content-type")?.includes("json"), "Expected JSON from Codex session");
     const s2 = await r2.json();
@@ -92,10 +115,20 @@ async function chatgpt_codex(operation, expected, id) {
       assert(Array.isArray(list), "Unrecognized Codex environments schema");
       for (const env of list) {
         assert(env && typeof env === "object", "Invalid Codex environment entry");
-        const name = typeof env.label === "string" ? env.label : (typeof env.name === "string" ? env.name : (typeof env.id === "string" ? env.id : ""));
-        for (const field of ["instructions", "agent_instructions", "setup_script", "environment_instructions"]) {
+        const name =
+          typeof env.label === "string"
+            ? env.label
+            : typeof env.name === "string"
+              ? env.name
+              : typeof env.id === "string"
+                ? env.id
+                : "";
+        for (const field of ["instructions", "agent_instructions", "environment_instructions"]) {
           const val = env[field];
-          assert(val === undefined || val === null || typeof val === "string", "Invalid Codex environment instruction field");
+          assert(
+            val === undefined || val === null || typeof val === "string",
+            "Invalid Codex environment instruction field",
+          );
           if (typeof val === "string" && val.trim()) {
             const entry = (name ? `[${name}] ` : "") + `${field}: ${val.trim()}`;
             if (!seen.has(entry)) {
@@ -133,7 +166,7 @@ async function chatgpt_codex(operation, expected, id) {
         const page = await get(u.toString());
         assert(page && Array.isArray(page.items), "Unrecognized Codex task list");
         for (const item of page.items) {
-          const tid = typeof item?.id === "string" ? item.id : (typeof item?.task_id === "string" ? item.task_id : "");
+          const tid = typeof item?.id === "string" ? item.id : typeof item?.task_id === "string" ? item.task_id : "";
           assert(item && typeof item === "object" && tid.length > 0, "Invalid Codex task list item");
           ids.add(tid);
         }
@@ -157,7 +190,7 @@ async function chatgpt_codex(operation, expected, id) {
     if (codexTasks?.__status !== 404) {
       assert(codexTasks && Array.isArray(codexTasks.items), "Unrecognized legacy Codex task list");
       for (const item of codexTasks.items) {
-        const tid = typeof item?.id === "string" ? item.id : (typeof item?.task_id === "string" ? item.task_id : "");
+        const tid = typeof item?.id === "string" ? item.id : typeof item?.task_id === "string" ? item.task_id : "";
         assert(item && typeof item === "object" && tid.length > 0, "Invalid legacy Codex task item");
         ids.add(tid);
       }
@@ -175,10 +208,11 @@ async function chatgpt_codex(operation, expected, id) {
   assert(task && typeof task === "object" && task.__status === undefined, "Codex task not found");
   assert(
     (task.id === undefined && task.task_id === undefined) || task.id === id || task.task_id === id,
-    "Codex task id mismatch"
+    "Codex task id mismatch",
   );
 
-  const title = typeof task.title === "string" ? task.title : (typeof task.prompt === "string" ? task.prompt.slice(0, 120) : id);
+  const title =
+    typeof task.title === "string" ? task.title : typeof task.prompt === "string" ? task.prompt.slice(0, 120) : id;
   const rawTurns = Array.isArray(task.turns)
     ? task.turns
     : Array.isArray(task.messages)
@@ -193,20 +227,34 @@ async function chatgpt_codex(operation, expected, id) {
     const t = rawTurns[i];
     assert(t && typeof t === "object", "Invalid Codex turn");
     const mid = typeof t.id === "string" && t.id ? t.id : `${id}#${i}`;
-    const roleRaw = typeof t.role === "string" ? t.role.toLowerCase() : (typeof t.type === "string" ? t.type.toLowerCase() : "");
+    const roleRaw =
+      typeof t.role === "string" ? t.role.toLowerCase() : typeof t.type === "string" ? t.type.toLowerCase() : "";
     assert(["user", "human", "assistant", "model", "system", "tool"].includes(roleRaw), "Unknown Codex turn role");
+    if (roleRaw === "system" || roleRaw === "tool") continue;
     const role = roleRaw === "user" || roleRaw === "human" ? "user" : "assistant";
     const textParts = [];
     assert(t.text === undefined || t.text === null || typeof t.text === "string", "Invalid Codex turn text");
-    assert(t.content === undefined || t.content === null || typeof t.content === "string", "Invalid Codex turn content");
-    assert(t.output_items === undefined || t.output_items === null || Array.isArray(t.output_items), "Invalid Codex output_items");
+    assert(
+      t.content === undefined || t.content === null || typeof t.content === "string",
+      "Invalid Codex turn content",
+    );
+    assert(
+      t.output_items === undefined || t.output_items === null || Array.isArray(t.output_items),
+      "Invalid Codex output_items",
+    );
     if (typeof t.text === "string" && t.text) textParts.push(t.text);
     else if (typeof t.content === "string" && t.content) textParts.push(t.content);
     else if (Array.isArray(t.output_items)) {
       for (const item of t.output_items) {
         assert(item && typeof item === "object", "Invalid Codex output item");
-        assert(item.text === undefined || item.text === null || typeof item.text === "string", "Invalid Codex output item text");
-        assert(item.message === undefined || item.message === null || typeof item.message === "string", "Invalid Codex output item message");
+        assert(
+          item.text === undefined || item.text === null || typeof item.text === "string",
+          "Invalid Codex output item text",
+        );
+        assert(
+          item.message === undefined || item.message === null || typeof item.message === "string",
+          "Invalid Codex output item message",
+        );
         if (typeof item.text === "string" && item.text) textParts.push(item.text);
         if (typeof item.message === "string" && item.message) textParts.push(item.message);
       }
@@ -214,9 +262,12 @@ async function chatgpt_codex(operation, expected, id) {
     const text = textParts.join("\n");
     if (!text) continue;
     const rawTime = t.created_at ?? t.timestamp ?? task.created_at;
-    const at = typeof rawTime === "number"
-      ? (rawTime < 1e12 ? Math.round(rawTime * 1000) : Math.round(rawTime))
-      : Date.parse(String(rawTime || ""));
+    const at =
+      typeof rawTime === "number"
+        ? rawTime < 1e12
+          ? Math.round(rawTime * 1000)
+          : Math.round(rawTime)
+        : Date.parse(String(rawTime || ""));
     assert(Number.isFinite(at) && at >= 0, "Invalid Codex turn timestamp");
     messages.push({
       id: mid,

@@ -1,42 +1,131 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><title>Notebooks</title>
-<style>
-body{width:360px;padding:14px 16px;background:#142321;color:#faf8f1;font:13px/1.4 system-ui}
-h1{font-size:20px;margin:0 0 10px}
-.row{display:flex;gap:8px;align-items:center;margin:8px 0}
-button,select,input{font:inherit;border:0;border-radius:7px;padding:8px 10px;background:#25403d;color:inherit}
-select{width:100%}
-input[type=number]{width:64px;text-align:center}
-#sync{background:#a0efd1;color:#102520;font-weight:600}
-button:disabled,input:disabled,select:disabled{opacity:.5}
-progress{width:100%;height:10px;margin:6px 0 8px;accent-color:#a0efd1}
-#report{white-space:pre-line;margin:6px 0;font-size:12.5px}
-#list{max-height:210px;overflow-y:auto;margin:6px 0;display:flex;flex-direction:column;gap:4px}
-.acc{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 8px;border-radius:6px;background:#1c312e;font-size:11.5px}
-.acc .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-.acc .st{font-variant-numeric:tabular-nums;white-space:nowrap;opacity:.9}
-.acc.done .st{color:#a0efd1}
-.acc.error .st,.acc.cancelled .st{color:#ff9b8f}
-.acc.running .st{color:#ffd88a}
-.acc.unsupported .st{color:#b9c7c4}
-.err{color:#ff9b8f;font-size:11px;margin-top:2px;word-break:break-word}
-small{opacity:.75;font-size:11px}
-</style>
-<h1>Notebooks</h1>
-<div class="row">
- <img id="provider-icon" width="18" height="18" alt="" hidden>
- <select id="accounts"></select>
-</div>
-<div class="row">
- <button id="sync" disabled>All</button>
- <button id="resume" disabled>Resume</button>
- <button id="memory" disabled>Memory</button>
- <label for="concurrency" style="margin-left:auto;font-size:12px;opacity:.85">Parallel</label>
- <input id="concurrency" type="number" min="1" max="16" value="4">
-</div>
-<p id="report">Checking open tabs…</p>
-<progress id="bar" value="0" max="1"></progress>
-<div id="list"></div>
-<p id="nblm" style="font-size:12px;opacity:.85;margin:4px 0 6px">NotebookLM: —</p>
-<small>Local archive only · Durable background sync continues if popup closes.</small>
-<script src="popup.js"></script>
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><title>Notebooks</title>
+  <style>
+    body {
+      width: 360px;
+      padding: 14px 16px;
+      background: #142321;
+      color: #faf8f1;
+      font: 13px/1.4 system-ui;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0 0 10px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin: 8px 0;
+    }
+    button,
+    select,
+    input {
+      font: inherit;
+      border: 0;
+      border-radius: 7px;
+      padding: 8px 10px;
+      background: #25403d;
+      color: inherit;
+    }
+    select {
+      width: 100%;
+    }
+    input[type="number"] {
+      width: 64px;
+      text-align: center;
+    }
+    #sync {
+      background: #a0efd1;
+      color: #102520;
+      font-weight: 600;
+    }
+    button:disabled,
+    input:disabled,
+    select:disabled {
+      opacity: 0.5;
+    }
+    progress {
+      width: 100%;
+      height: 10px;
+      margin: 6px 0 8px;
+      accent-color: #a0efd1;
+    }
+    #report {
+      white-space: pre-line;
+      margin: 6px 0;
+      font-size: 12.5px;
+    }
+    #list {
+      max-height: 210px;
+      overflow-y: auto;
+      margin: 6px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .acc {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #1c312e;
+      font-size: 11.5px;
+    }
+    .acc .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .acc .st {
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      opacity: 0.9;
+    }
+    .acc.done .st {
+      color: #a0efd1;
+    }
+    .acc.error .st,
+    .acc.cancelled .st {
+      color: #ff9b8f;
+    }
+    .acc.running .st {
+      color: #ffd88a;
+    }
+    .acc.unsupported .st {
+      color: #b9c7c4;
+    }
+    .err {
+      color: #ff9b8f;
+      font-size: 11px;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+    small {
+      opacity: 0.75;
+      font-size: 11px;
+    }
+  </style>
+  <h1>Notebooks</h1>
+  <div class="row">
+    <img id="provider-icon" width="18" height="18" alt="" hidden />
+    <select id="accounts"></select>
+  </div>
+  <div class="row">
+    <button id="sync" disabled>All</button>
+    <button id="resume" disabled>Resume</button>
+    <button id="memory" disabled>Memory</button>
+    <label for="concurrency" style="margin-left: auto; font-size: 12px; opacity: 0.85">Parallel</label>
+    <input id="concurrency" type="number" min="1" max="16" value="4" />
+  </div>
+  <p id="report">Checking open tabs…</p>
+  <progress id="bar" value="0" max="1"></progress>
+  <div id="list"></div>
+  <p id="nblm" style="font-size: 12px; opacity: 0.85; margin: 4px 0 6px">NotebookLM: —</p>
+  <small>Local archive only · Durable background sync continues if popup closes.</small>
+  <script src="popup.js"></script>
 </html>

@@ -138,7 +138,7 @@ PYCONFIG
   FILTERED=$(echo "$OUT" | grep -v '^\[WARNING\] New page opened')
   echo "$FILTERED" | grep -E "^\[log\] (batch|finished:)|quarantined|Error|error|timed out|Unrecognized|failed" | tail -n 12
   if [ "$RC" -ne 0 ]; then
-    if echo "$FILTERED" | grep -qi "timed out"; then
+    if echo "$FILTERED" | grep -qiE "timed out after [0-9]+|TimeoutError|ETIMEDOUT|playwriter.*timed out"; then
       consec_timeouts=$((consec_timeouts + 1))
       echo "[loop $i] timeout #${consec_timeouts}/${MAX_CONSEC_TIMEOUTS} after ${dt}s — backing off to batch=1 maxBatches=1 and retrying..."
       if [ "$consec_timeouts" -ge "$MAX_CONSEC_TIMEOUTS" ]; then
@@ -171,8 +171,8 @@ PYCONFIG
   consec_timeouts=0
   consec_429=0
   cur_batch="$BATCH"
-  sleep 1
   cur_max_batches="$MAX_BATCHES"
+  sleep 1
 done
 echo "MAX_LOOPS ($MAX_LOOPS) reached."
 exit 2

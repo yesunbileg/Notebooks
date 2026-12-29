@@ -63,6 +63,44 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const MIGRATION_5: &str = "BEGIN IMMEDIATE;
+CREATE INDEX IF NOT EXISTS message_conv_seq ON message(conversation_id, seq);
+CREATE TABLE IF NOT EXISTS branch_edge(
+    conversation_id INTEGER NOT NULL REFERENCES conversation(id),
+    child           TEXT NOT NULL,
+    parent          TEXT,
+    PRIMARY KEY(conversation_id, child)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_receipt(
+    service        TEXT NOT NULL,
+    account        TEXT NOT NULL,
+    chat_id        TEXT NOT NULL,
+    mid            TEXT NOT NULL,
+    native_ref     TEXT NOT NULL,
+    descriptor_sha TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    size           INTEGER NOT NULL,
+    at_ms          INTEGER NOT NULL,
+    file_id        TEXT NOT NULL REFERENCES web_file(id),
+    sha256         TEXT NOT NULL,
+    PRIMARY KEY(service, account, chat_id, mid, native_ref)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS memory_revision(
+    id      INTEGER PRIMARY KEY,
+    service TEXT NOT NULL,
+    account TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    body    TEXT NOT NULL,
+    sha     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_latest ON memory_revision(service, account, kind, id);
+CREATE TABLE IF NOT EXISTS google_account(slot INTEGER PRIMARY KEY CHECK(slot=1), account TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS google_doc(sha TEXT PRIMARY KEY, document_id TEXT UNIQUE NOT NULL, verified INTEGER NOT NULL DEFAULT 0, revision INTEGER) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS google_notebook_source(sha TEXT NOT NULL, notebook_id TEXT NOT NULL, source_id TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sha, notebook_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS google_summ_rollover(old_notebook_id TEXT PRIMARY KEY, new_notebook_id TEXT NOT NULL, old_title TEXT NOT NULL, coverage_sha TEXT NOT NULL, source_count INTEGER NOT NULL, parts_json TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+PRAGMA user_version = 5;
+COMMIT;";
+
 impl Store {
     pub fn setup(root: &Path) -> Result<Self> {
         for dir in ["Files", "skills", "backups", ".data/raw", ".data/outbox"] {
@@ -115,10 +153,8 @@ impl Store {
         if !path.exists() {
             return Err("archive not found, run `notebooks setup` first".into());
         }
-        let lock = Self::acquire_lock_wait(
-            &root.join(".data/lock"),
-            std::time::Duration::from_secs(30),
-        )?;
+        let lock =
+            Self::acquire_lock_wait(&root.join(".data/lock"), std::time::Duration::from_secs(30))?;
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000;",
@@ -129,12 +165,16 @@ impl Store {
                 return Err(format!("archive is damaged: {check}").into());
             }
         }
-        match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
-            1..=4 => {}
+        let mut version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => {
+                db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?;
+                version = 1;
+            }
+            1..=5 => {}
             v => return Err(format!("unknown archive version {v}").into()),
         }
-        if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 1 {
+        if version == 1 {
             db.execute_batch(
                 "BEGIN IMMEDIATE;
  CREATE TABLE activity(
@@ -145,12 +185,18 @@ impl Store {
  PRAGMA user_version=2;
  COMMIT;",
             )?;
+            version = 2;
         }
-        if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 2 {
+        if version == 2 {
             db.execute_batch(crate::files::MIGRATION)?;
+            version = 3;
         }
-        if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 3 {
+        if version == 3 {
             db.execute_batch(crate::checkpoint::MIGRATION)?;
+            version = 4;
+        }
+        if version == 4 {
+            db.execute_batch(MIGRATION_5)?;
         }
         Ok(Self {
             db,
@@ -161,6 +207,10 @@ impl Store {
 
     /// Adds what is new. An edited message becomes a new revision; nothing is deleted.
     pub fn save(&mut self, conversation: &Conversation) -> Result<Counts> {
+        Ok(self.save_with_id(conversation)?.1)
+    }
+
+    pub fn save_with_id(&mut self, conversation: &Conversation) -> Result<(i64, Counts)> {
         let tx = self.db.transaction()?;
         let mut counts = Counts::default();
         let key: i64 = tx.query_row(
@@ -227,7 +277,7 @@ impl Store {
             ])?;
         }
         tx.commit()?;
-        Ok(counts)
+        Ok((key, counts))
     }
 
     pub fn backup(&self) -> Result<()> {
@@ -240,7 +290,9 @@ impl Store {
             .mode(0o600)
             .open(&temp)?;
         self.db.backup(rusqlite::DatabaseName::Main, &temp, None)?;
+        fs::File::open(&temp)?.sync_all()?;
         fs::rename(temp, dir.join("archive.sqlite"))?;
+        fs::File::open(&dir)?.sync_all()?;
         Ok(())
     }
 }
