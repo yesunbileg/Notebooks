@@ -1,6 +1,11 @@
 // Runs in the selected ChatGPT tab for Codex Web tasks, sessions, environments, and instructions.
 // Never export, log, or store session cookies or access tokens.
-async function chatgpt_codex(operation, expected, id) {
+async function chatgpt_codex(operation, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return chatgpt_codex(operation, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   if (location.origin !== "https://chatgpt.com") throw Error("origin");
   const assert = (ok, msg = "Unrecognized Codex response") => {
     if (!ok) throw Error(msg);

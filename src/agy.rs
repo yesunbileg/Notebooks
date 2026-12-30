@@ -1,5 +1,6 @@
 //! Agy (Antigravity CLI) transcripts: `brain/<id>/.system_generated/logs/`. Read only.
 
+use crate::codex::whole_lines;
 use crate::model::{Conversation, Message, Result, Role, title_from};
 use crate::time::parse_utc;
 use serde_json::Value;
@@ -22,13 +23,31 @@ fn request(content: &str) -> Result<&str> {
     Ok(text.trim())
 }
 
-pub fn parse(id: &str, raw: &str) -> Result<Option<Conversation>> {
-    let complete = &raw[..raw.rfind('\n').map_or(0, |i| i + 1)];
-    let mut messages: Vec<Message> = Vec::new();
+pub struct Parsed {
+    pub conversation: Option<Conversation>,
+    /// Lines that are not JSON. The rest of the session is still imported.
+    pub damaged: Vec<String>,
+}
 
-    for (number, line) in complete.lines().enumerate() {
-        let record: Value =
-            serde_json::from_str(line).map_err(|e| format!("line {}: {e}", number + 1))?;
+pub fn parse(id: &str, raw: &[u8]) -> Result<Parsed> {
+    let mut messages: Vec<Message> = Vec::new();
+    let mut damaged = Vec::new();
+
+    for (number, line) in whole_lines(raw).enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let record: Value = match serde_json::from_slice(line) {
+            Ok(record) => record,
+            Err(e) if e.is_eof() => {
+                eprintln!("Warning: torn line {} skipped", number + 1);
+                continue;
+            }
+            Err(e) => {
+                damaged.push(format!("line {}: {e}", number + 1));
+                continue;
+            }
+        };
         if matches!(record["status"].as_str(), Some("RUNNING" | "CANCELED")) {
             continue;
         }
@@ -83,13 +102,17 @@ pub fn parse(id: &str, raw: &str) -> Result<Option<Conversation>> {
         .find(|m| m.role == Role::User)
         .map(|m| title_from(&m.text))
         .unwrap_or_default();
-    Ok((!messages.is_empty()).then(|| Conversation {
+    let conversation = (!messages.is_empty()).then(|| Conversation {
         service: "agy",
         account: "local".into(),
         id: id.to_owned(),
         title,
         messages,
-    }))
+    });
+    Ok(Parsed {
+        conversation,
+        damaged,
+    })
 }
 
 #[test]

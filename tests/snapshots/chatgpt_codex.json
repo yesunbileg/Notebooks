@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "service": "chatgpt_codex",
+  "account": "user/acct",
+  "id": "task_1",
+  "title": "codex web",
+  "sourceCount": 2,
+  "messages": [
+    {
+      "id": "t1",
+      "parent": null,
+      "role": "user",
+      "at": 1798361940000,
+      "text": "Fix"
+    },
+    {
+      "id": "t2",
+      "parent": null,
+      "role": "assistant",
+      "at": 1798361940000,
+      "text": "Fixed"
+    }
+  ],
+  "refs": [],
+  "files": 0
+}

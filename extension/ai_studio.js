@@ -1,4 +1,9 @@
-async function ai_studio(op, expected, id) {
+async function ai_studio(op, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return ai_studio(op, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   const check = v => {
     if (!v) throw Error("Unsupported AI Studio response");
   };
@@ -101,7 +106,7 @@ async function ai_studio(op, expected, id) {
       rows = new Map();
     do {
       const prev = JSON.stringify(cursor);
-      check(!visited.has(prev) && visited.size < 100);
+      check(!visited.has(prev) && visited.size < 5000);
       visited.add(prev);
       const page = await rpc("ListPrompts", cursor === null ? [100] : [100, null, cursor]);
       check(Array.isArray(page));
@@ -113,7 +118,8 @@ async function ai_studio(op, expected, id) {
         check(row[4] === null || row[4] === undefined || Array.isArray(row[4]));
         const title = typeof row[4]?.[0] === "string" ? row[4][0] : "";
         const at = toMs(row[4]?.[4]?.[0]);
-        rows.set(row[0], at === null ? { id: row[0], title } : { id: row[0], title, at });
+        // row[4][4][0] is the last change, so an unchanged prompt need not be read again.
+        rows.set(row[0], at === null ? { id: row[0], title } : { id: row[0], title, at, revision: String(at) });
       }
       cursor = typeof page[1] === "string" && page[1].length > 0 ? page[1] : null;
     } while (cursor !== null);

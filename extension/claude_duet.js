@@ -1,6 +1,11 @@
 // Runs in the selected Claude tab for Duet conversations, memory, instructions, and files.
 // Shares the exact account.uuid/org identity with claude.js so Rust deduplicates shared memory.
-async function claude_duet(operation, expected, id) {
+async function claude_duet(operation, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return claude_duet(operation, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   if (location.origin !== "https://claude.ai") throw Error("origin");
   const assert = (ok, msg = "Unrecognized Claude Duet response") => {
     if (!ok) throw Error(msg);

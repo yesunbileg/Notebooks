@@ -344,5 +344,17 @@ export async function publish(state) {
       notebookId,
     });
   }
+  // Record the fill level for the popup. Publication already succeeded, so only report a failure.
+  try {
+    const final = await runNblm({ nblmOp: "get", notebookId });
+    const saved = host("google-notebook-status", {
+      notebook_id: notebookId,
+      title: final.title || "",
+      source_count: final.sourceCount,
+    });
+    summary.statusRecorded = saved.ok === true;
+  } catch (e) {
+    summary.statusRecorded = false;
+  }
   return { ok: true, notebookId, ...summary };
 }

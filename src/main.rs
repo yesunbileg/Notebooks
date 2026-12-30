@@ -13,6 +13,7 @@ mod store;
 mod summ;
 mod sync;
 mod time;
+mod verify;
 mod web;
 
 use model::Result;
@@ -21,7 +22,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use store::Store;
 
-const USAGE: &str = "usage: notebooks <setup|sync|build|status|pack|summ [--packs|--rollover]>";
+const USAGE: &str =
+    "usage: notebooks <setup|sync|build|status|verify|pack|summ [--packs|--rollover]>";
 
 fn root() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("NOTEBOOKS_HOME").filter(|v| !v.is_empty()) {
@@ -70,6 +72,11 @@ fn run() -> Result<ExitCode> {
             "Prepared: {} local documents",
             pack::run(&Store::open(&root)?)?
         ),
+        "verify" => {
+            if verify::run(&Store::open(&root)?)? > 0 {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         "status" => {
             let store = Store::open(&root)?;
             let count = |sql: &str| store.db.query_row(sql, [], |r| r.get::<_, i64>(0));

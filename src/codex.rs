@@ -30,17 +30,25 @@ fn injected(text: &str) -> bool {
         || (start.starts_with("<skill>") && end.ends_with("</skill>") && start.contains("<name>"))
 }
 
-/// The text of a rollout file, decompressing `.zst` (which may hold several frames).
-pub fn decode(path: &Path, bytes: &[u8]) -> Result<String> {
+/// The bytes of a rollout file, decompressing `.zst` (which may hold several frames).
+pub fn decode(path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>> {
     if path.extension().is_none_or(|e| e != "zst") {
-        return Ok(String::from_utf8(bytes.to_vec())?);
+        return Ok(bytes);
     }
-    let mut source = bytes;
+    let mut source = bytes.as_slice();
     let mut out = Vec::new();
     while !source.is_empty() {
         ruzstd::decoding::StreamingDecoder::new(&mut source)?.read_to_end(&mut out)?;
     }
-    Ok(String::from_utf8(out)?)
+    Ok(out)
+}
+
+/// Whole lines only: a session still being written may end in half a line, even half a character.
+pub(crate) fn whole_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let end = raw.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    raw[..end]
+        .split_inclusive(|&b| b == b'\n')
+        .map(|line| line.trim_ascii())
 }
 
 /// Identity that survives a thread being continued or forked into another file.
@@ -81,19 +89,18 @@ fn conversation(id: String, messages: Vec<Message>) -> Conversation {
 }
 
 /// One rollout file. Several files may belong to the same thread.
-pub fn parse(raw: &str) -> Result<Option<Conversation>> {
-    // A session still being written may end in half a line. Take whole lines only.
-    let complete = &raw[..raw.rfind('\n').map_or(0, |i| i + 1)];
+pub fn parse(raw: &[u8]) -> Result<Option<Conversation>> {
     let (mut id, mut model, mut effort) = (None, None, None);
     // A forked subagent starts with a copy of its parent; that belongs to the parent.
     let mut own_from = 0;
     let mut messages: Vec<Message> = Vec::new();
 
-    for (number, line) in complete.lines().enumerate() {
-        if line.trim().is_empty() {
+    for (number, line) in whole_lines(raw).enumerate() {
+        if line.is_empty() {
             continue;
         }
-        let record: Value = match serde_json::from_str(line) {
+        // Each line is checked alone, so a character cut in half only spoils its own line.
+        let record: Value = match serde_json::from_slice(line) {
             Ok(record) => record,
             // A write cut off by a crash; Codex carried on at the next line.
             Err(e) if e.is_eof() => {
@@ -172,6 +179,7 @@ pub fn parse(raw: &str) -> Result<Option<Conversation>> {
                             part["text"].as_str().unwrap_or_default()
                         }
                         Some("input_image") => "[image]",
+                        Some("input_audio") => "[audio]",
                         other => return Err(format!("unknown content type {other:?}").into()),
                     };
                     if role == Role::Ai || !injected(piece) {
@@ -193,6 +201,21 @@ pub fn parse(raw: &str) -> Result<Option<Conversation>> {
                 Some("realtime_session_started" | "realtime_session_closed") => continue,
                 other => return Err(format!("unknown voice item {other:?}").into()),
             },
+            // What one agent told another. An encrypted body has no readable text.
+            Some("inter_agent_communication") => {
+                let content = payload["content"].as_str().unwrap_or_default();
+                if content.is_empty() {
+                    continue;
+                }
+                let (Some(author), Some(recipient)) = (text_of("author"), text_of("recipient"))
+                else {
+                    return Err("agent communication without author or recipient".into());
+                };
+                (
+                    Role::Ai,
+                    format!("[Agent {author} → {recipient}]\n{content}"),
+                )
+            }
             // Tool calls, reasoning and UI event mirrors are not transcript messages.
             Some(
                 "response_item"
@@ -201,7 +224,9 @@ pub fn parse(raw: &str) -> Result<Option<Conversation>> {
                 | "world_state"
                 | "inter_agent_communication_metadata"
                 | "token_usage_record"
-                | "retained_context",
+                | "retained_context"
+                | "dynamic_tools_updated"
+                | "security_risk_score",
             ) => continue,
             other => return Err(format!("unknown record type {other:?}").into()),
         };
@@ -351,8 +376,8 @@ pub fn prompts(home: &Path, wanted: &HashSet<&String>) -> Result<Vec<Conversatio
     let mut dup_counts: HashMap<(String, i64, String), usize> = HashMap::new();
     let path = home.join("history.jsonl");
     if path.exists() {
-        for line in std::fs::read_to_string(path)?.lines() {
-            let Ok(record) = serde_json::from_str::<Value>(line) else {
+        for line in std::fs::read(path)?.split(|&b| b == b'\n') {
+            let Ok(record) = serde_json::from_slice::<Value>(line) else {
                 continue;
             };
             let (Some(id), Some(seconds), Some(text)) = (
@@ -402,6 +427,52 @@ pub fn prompts(home: &Path, wanted: &HashSet<&String>) -> Result<Vec<Conversatio
         .into_iter()
         .map(|(id, messages)| conversation(id, messages))
         .collect())
+}
+
+/// Global instructions and memory files Codex keeps in its home. Read only.
+pub fn memory(home: &Path) -> Result<[(&'static str, String); 2]> {
+    let (mut instructions, mut memory) = (String::new(), String::new());
+    for name in ["AGENTS.override.md", "AGENTS.md"] {
+        append_memory(&home.join(name), name, &mut instructions)?;
+    }
+    for name in ["memories", "memories_v2"] {
+        append_memory(&home.join(name), name, &mut memory)?;
+    }
+    Ok([("instructions", instructions), ("memory", memory)])
+}
+
+/// Appends a text file, or every text file below a folder in name order. Symlinks,
+/// hidden entries, `Private` folders, binaries and files over 2 MB are left out.
+fn append_memory(path: &Path, label: &str, out: &mut String) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.is_dir() {
+        let mut names = std::fs::read_dir(path)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        for name in names {
+            if !name.starts_with('.') && name != "Private" {
+                append_memory(&path.join(&name), &format!("{label}/{name}"), out)?;
+            }
+        }
+    } else if meta.is_file() {
+        match (meta.len() <= 2_000_000)
+            .then(|| std::fs::read(path))
+            .transpose()?
+            .map(String::from_utf8)
+        {
+            Some(Ok(text)) if !text.trim().is_empty() => {
+                out.push_str(&format!("## {label}\n{}\n\n", text.trim_end()));
+            }
+            Some(Ok(_)) => {}
+            _ => eprintln!("Warning: memory file skipped (binary or too large): {label}"),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -737,6 +737,7 @@ test("manifest host permissions and background registry include all 7 services w
       "ai_studio:123456789012345678901",
       "chatgpt:u2/a2",
       "chatgpt_codex:u2/a2",
+      "chatgpt_dots:u2/a2",
       "claude:u1/o1",
       "claude_duet:u1/o1",
       "gemini:123456789012345678901",

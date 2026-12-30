@@ -126,6 +126,12 @@ function renderState(state) {
       err.textContent = a.error;
       left.appendChild(err);
     }
+    if (a.warning) {
+      const note = document.createElement("div");
+      note.className = "err";
+      note.textContent = a.warning;
+      left.appendChild(note);
+    }
     const st = document.createElement("div");
     st.className = "st";
     if (a.status === "done") st.textContent = a.total ? "✓ " + a.done + "/" + a.total : "✓";

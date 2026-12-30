@@ -190,7 +190,7 @@ test("gemini adapter extracts timestamps, models, branch parents, fileMeta, save
     const replay = await syncCtx.syncBatch({
       service: "gemini",
       account: acct,
-      invoke: (op, a, item) => gemini(op, a, item),
+      invoke: (op, a, item) => (assert.notEqual(op, "read", "unchanged chat read again"), gemini(op, a, item)),
       send,
       restart: true,
       limit: 10,
@@ -198,7 +198,8 @@ test("gemini adapter extracts timestamps, models, branch parents, fileMeta, save
     assert.equal(replay.prepared, true);
     assert.equal(replay.new, 0);
     assert.equal(replay.changed, 0);
-    assert.equal(replay.skipped, 4);
+    assert.equal(replay.skipped, 0);
+    assert.equal(replay.done, replay.total);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

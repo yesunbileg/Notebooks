@@ -10,7 +10,11 @@ async function syncBatch({
   progress = () => {},
   fileLimit = null,
   rateLimit = null,
+  label = "",
 }) {
+  // Host errors that would fail every chat; any other rejection concerns one chat only.
+  const HOST_BROKEN = /lock timeout|archive|database|disk|no space|os error (5|13|28|30|122)\b|stale run|unknown operation|unsupported data|unknown service/i;
+  const BATCH_FATAL = /account|identity|session|cancelled|\b(401|403|429)\b|rate limit|too many requests|native|digest|acknowledgement/i;
   const host = async data => {
     if (
       (data.account !== undefined && data.account !== account) ||
@@ -18,8 +22,11 @@ async function syncBatch({
     )
       throw Error("Native account binding mismatch");
     const result = await send({ ...data, version: 1, service, account });
-    if (result?.ok !== true)
-      throw Error(result?.error ? "Native host rejected operation: " + result.error : "Native host rejected operation");
+    if (result?.ok !== true) {
+      const error = Error(result?.error ? "Native host rejected operation: " + result.error : "Native host rejected operation");
+      if (result?.error) Object.assign(error, { code: "HOST_REJECTED", reason: result.error });
+      throw error;
+    }
     return result;
   };
   const call = async (op, id, item) => {
@@ -32,6 +39,7 @@ async function syncBatch({
   };
   const page = failures ? { batch: limit + 1, deferred: [...failures.keys()] } : {};
   let job = await host({ op: "sync-state", ...page });
+  let warning = "";
   if (restart || job.run === null) {
     if (
       service === "claude" ||
@@ -54,6 +62,9 @@ async function syncBatch({
     const items = await call("list", account);
     if (!Array.isArray(items)) throw Error("Unrecognized inventory");
     job = await host({ op: "sync-start", items, ...page });
+    if (job.missing)
+      warning = job.missing.missing + " of " + job.missing.previous +
+        " previously listed chats are missing. Check the account; the archive keeps them.";
   }
   const report = {
     total: job.total,
@@ -68,6 +79,7 @@ async function syncBatch({
     linked: 0,
     filesPending: 0,
     prepared: job.prepared,
+    ...(warning ? { warning } : {}),
   };
   const refDescriptor = ref => {
     const native_ref =
@@ -98,7 +110,8 @@ async function syncBatch({
   if (job.prepared) return report;
   const pending = job.pending.filter(item => !failures?.has(typeof item === "string" ? item : item.id));
   const importChat = async (item, cid) => {
-    const data = await call("read", account, item.revision ? cid : item);
+    // Gemini and AI Studio read from the list entry (it carries the title).
+    const data = await call("read", account, item.revision && service !== "gemini" && service !== "ai_studio" ? cid : item);
     if (data.id !== cid || data.account !== account || data.service !== service || !Array.isArray(data.messages))
       throw Error("Chat identity changed");
     const { refs = [], ...chat } = data;
@@ -118,7 +131,7 @@ async function syncBatch({
           metadataOnly += message.fileMeta.length;
         }
       }
-      const saved = await host(chat);
+      const saved = await host(label ? { ...chat, email: label } : chat);
       report.filesPending += metadataOnly;
       const descs = refs.map(refDescriptor);
       const verifiedIdx = new Set();
@@ -191,7 +204,7 @@ async function syncBatch({
       }
       for (const k of ["new", "changed", "skipped"]) report[k] += saved[k];
     } else report.empty++;
-    await host({ op: "sync-ack", run: job.run, id: cid, empty });
+    await host({ op: "sync-ack", run: job.run, id: cid, empty, ...(data.emptyAnswers ? { volatile: true } : {}) });
   };
   for (const item of pending.slice(0, limit)) {
     const cid = typeof item === "string" ? item : item.id;
@@ -201,15 +214,17 @@ async function syncBatch({
     } catch (error) {
       const reason = error?.message || String(error);
       // An account switch or broken host invalidates the whole batch.
-      if (!failures || /account|identity|session|cancelled|401|403|429|native|digest|acknowledgement/i.test(reason))
-        throw error;
+      const oneChat = error?.code === "HOST_REJECTED" && !HOST_BROKEN.test(error.reason);
+      if (!failures || (!oneChat && (BATCH_FATAL.test(reason) || error?.status === 429))) throw error;
       failures.set(cid, reason);
     }
     report.attempted++;
     progress(report);
   }
   if (failures?.size && pending.length <= limit) {
-    const [id, reason] = failures.entries().next().value;
+    // Build the chats that did import before reporting the ones that did not.
+    await host({ op: "prepare" });
+    const [id, reason] = [...failures].find(([key]) => key !== "memory") || [...failures][0];
     throw Error(failures.size + " unreadable chats pending. First: " + id + " (" + reason + ")");
   }
   if (report.done === report.total) {

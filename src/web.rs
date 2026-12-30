@@ -11,6 +11,9 @@ pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .ok_or_else(|| "missing field".into())
 }
 fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
+    if v["version"] == 1 && v["op"] == "notebook-status" {
+        return crate::google::notebook_status(root);
+    }
     if v["version"] == 1 && v["op"].as_str().is_some_and(|s| s.starts_with("google-")) {
         return crate::google::handle(root, v);
     }
@@ -151,6 +154,13 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
         title: v["title"].as_str().ok_or("invalid title")?.into(),
         messages,
     };
+    if let Some(email) = v["email"].as_str().filter(|s| valid_email(s)) {
+        store.db.execute(
+            "INSERT INTO account_email VALUES(?1,?2,?3)
+             ON CONFLICT(service,account) DO UPDATE SET email=excluded.email",
+            rusqlite::params![service, account, email],
+        )?;
+    }
     let (cid, counts) = store.save_with_id(&conversation)?;
     let tx = store.db.transaction()?;
     {
@@ -171,6 +181,14 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     }
     tx.commit()?;
     Ok(json!({"ok":true,"new":counts.new,"changed":counts.changed,"skipped":counts.skipped}))
+}
+/// Shape check only: the value goes into one header line.
+fn valid_email(s: &str) -> bool {
+    s.len() <= 254
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        && s.split_once('@').is_some_and(|(user, host)| {
+            !user.is_empty() && host.contains('.') && !host.contains('@')
+        })
 }
 pub fn native(root: &std::path::Path) -> Result<()> {
     let mut input = std::io::stdin().lock();

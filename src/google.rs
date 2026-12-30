@@ -72,6 +72,19 @@ fn load_pack(root: &Path, hash: &str) -> Result<String> {
     verify_pack_file(&dir, hash)
 }
 
+const NOTEBOOK_STATUS: &str = ".data/notebook-status.json";
+
+/// The fill level recorded by the last publication; `null` until one has run.
+pub fn notebook_status(root: &Path) -> Result<Value> {
+    let mut status = match std::fs::read(root.join(NOTEBOOK_STATUS)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"sourceCount":null}),
+        Err(e) => return Err(e.into()),
+    };
+    status["ok"] = json!(true);
+    Ok(status)
+}
+
 pub fn handle(root: &Path, v: &Value) -> Result<Value> {
     let account = field(v, "account")?;
     if account.len() != 21 || !account.bytes().all(|b| b.is_ascii_digit()) {
@@ -124,6 +137,35 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
         None
     };
     let mut s = Store::open_writer(root)?;
+
+    if op == "google-notebook-status" {
+        let notebook_id = field(v, "notebook_id")?;
+        let title = v["title"].as_str().unwrap_or_default();
+        let count = v["source_count"]
+            .as_u64()
+            .filter(|n| *n <= 1000)
+            .ok_or("invalid source_count")?;
+        if !valid_id(notebook_id) || title.len() > 1000 {
+            return Err("invalid notebook status".into());
+        }
+        let bound: String =
+            s.db.query_row("SELECT account FROM google_account WHERE slot=1", [], |r| {
+                r.get(0)
+            })?;
+        if bound != account {
+            return Err("Google account mismatch".into());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        crate::build::write_atomic(
+            &root.join(NOTEBOOK_STATUS),
+            &serde_json::to_vec(&json!({
+                "notebookId":notebook_id,"title":title,"sourceCount":count,"updatedAt":now
+            }))?,
+        )?;
+        return Ok(json!({"ok":true}));
+    }
 
     if op == "google-preflight" {
         check_archive_ready(&s)?;

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "service": "claude_duet",
+  "account": "u0000000-0000-4000-8000-000000000000/a0000000-0000-4000-8000-000000000000",
+  "id": "c0000000-0000-4000-8000-000000000000",
+  "title": "claude_duet",
+  "sourceCount": 2,
+  "messages": [
+    {
+      "hasFile": false,
+      "id": "m1",
+      "parent": null,
+      "role": "user",
+      "at": 1798361940000,
+      "text": "Сайн уу"
+    },
+    {
+      "hasFile": false,
+      "id": "m2",
+      "parent": "m1",
+      "role": "assistant",
+      "at": 1798361940000,
+      "text": "Сайн"
+    }
+  ],
+  "refs": [],
+  "files": 0
+}

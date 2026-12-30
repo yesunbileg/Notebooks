@@ -22,9 +22,13 @@ CREATE TABLE file_link(cid INTEGER NOT NULL REFERENCES conversation(id),mid TEXT
 CREATE INDEX pending_file ON file_link(cid) WHERE part IS NULL;
 PRAGMA user_version=3; COMMIT;";
 
-fn leaf(name: &str, id: &str, at: i64) -> Result<(String, String)> {
+/// Longest file name Linux file systems accept, in bytes.
+const NAME_MAX: usize = 255;
+
+/// Month folder and on-disk name. The full original name stays in the database.
+pub(crate) fn leaf(name: &str, id: &str, at: i64) -> Result<(String, String)> {
     if name.is_empty()
-        || name.len() > 220
+        || name.len() > 4096
         || name.contains(['/', '\\'])
         || name.chars().any(char::is_control)
         || !(0..=253402271999999).contains(&at)
@@ -32,11 +36,24 @@ fn leaf(name: &str, id: &str, at: i64) -> Result<(String, String)> {
         return Err("bad file metadata".into());
     }
     let date = stamp(at);
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
-        _ => (name, String::new()),
+    let day = &date[8..];
+    let (mut stem, mut ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, &name[s.len()..]),
+        _ => (name, ""),
     };
-    Ok((date[..7].into(), format!("{}_{stem}_{id}{ext}", &date[8..])))
+    // Only names that could not exist on disk are shortened, so earlier paths never move.
+    let fixed = day.len() + id.len() + 2;
+    if fixed + stem.len() + ext.len() > NAME_MAX {
+        if ext.len() > 32 {
+            (stem, ext) = (name, "");
+        }
+        let mut end = stem.len().min(NAME_MAX - fixed - ext.len());
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        stem = &stem[..end];
+    }
+    Ok((date[..7].into(), format!("{day}_{stem}_{id}{ext}")))
 }
 fn reference(db: &rusqlite::Connection, v: &Value) -> Result<i64> {
     let cid: i64 = db.query_row(

@@ -4,6 +4,11 @@ const DEFAULT_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 16;
 const DEFAULT_FILE_CONCURRENCY = 2;
 
+// Listing or reading a large account takes many requests. Each request has its own 30s
+// timeout inside the adapter; these only stop a hung tab and stay below MV3's 5 minutes.
+const OP_TIMEOUTS_MS = { list: 290000, read: 290000, file: 290000, "file-chunk": 120000, memory: 120000 };
+const NETWORK_RETRY_WAITS_MS = [2000, 5000];
+
 const DEFAULT_SERVICE_LIMITS = {
   claude: {
     maxConcurrent: 2,
@@ -170,17 +175,25 @@ function isRateLimitError(err) {
   if (err.status === 429 || err.code === 429 || err.code === "RATE_LIMIT") return true;
   const msg = String(err.message || err).toLowerCase();
   return (
-    msg.includes("429") ||
+    /\b429\b/.test(msg) ||
     msg.includes("rate limit") ||
     msg.includes("too many requests") ||
     msg.includes("quota exceeded")
   );
 }
 
+// No answer at all. Every adapter operation only reads, so it is safe to repeat.
+function isNetworkError(err) {
+  if (!err) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  return /^(failed to fetch|networkerror|network error|load failed|fetch failed)/i.test(String(err.message || ""));
+}
+
 function isRetryableError(err) {
   if (!err) return false;
   if (isRateLimitError(err)) return true;
   if (err.code === "TIMEOUT") return true;
+  if (isNetworkError(err)) return true;
   if (err.status === 502 || err.status === 503 || err.status === 504) return true;
   return false;
 }
@@ -211,7 +224,12 @@ function createServiceLimiter(service, overrides = {}) {
     baseBackoffMs: 250,
     maxBackoffMs: 8000,
   };
-  const cfg = { ...base, ...overrides };
+  const cfg = {
+    ...base,
+    opTimeouts: overrides.timeoutMs === undefined ? OP_TIMEOUTS_MS : {},
+    networkWaitsMs: NETWORK_RETRY_WAITS_MS,
+    ...overrides,
+  };
   const sem = createSemaphore(cfg.maxConcurrent);
   let nextAllowedAt = 0;
   let cooldownUntil = 0;
@@ -225,6 +243,7 @@ function createServiceLimiter(service, overrides = {}) {
     },
     async run(fn, op = "op") {
       let attempt = 0;
+      const timeoutMs = cfg.opTimeouts[op] ?? cfg.timeoutMs;
       while (true) {
         try {
           return await sem(async () => {
@@ -234,10 +253,14 @@ function createServiceLimiter(service, overrides = {}) {
             if (cfg.minIntervalMs > 0) {
               nextAllowedAt = Date.now() + cfg.minIntervalMs;
             }
-            return await withTimeout(fn, cfg.timeoutMs, service + ":" + op);
+            return await withTimeout(fn, timeoutMs, service + ":" + op);
           });
         } catch (err) {
-          if (isNonRetryableError(err) || !isRetryableError(err) || attempt >= cfg.maxRetries) {
+          const network = isNetworkError(err);
+          // A long operation that timed out once is worth one more try, not three.
+          const retries = network ? cfg.networkWaitsMs.length
+            : err?.code === "TIMEOUT" && timeoutMs > cfg.timeoutMs ? 1 : cfg.maxRetries;
+          if (isNonRetryableError(err) || !isRetryableError(err) || attempt >= retries) {
             throw err;
           }
           attempt++;
@@ -245,7 +268,7 @@ function createServiceLimiter(service, overrides = {}) {
           if (is429) rateLimitHits++;
           const exp = Math.min(cfg.maxBackoffMs, cfg.baseBackoffMs * Math.pow(2, attempt - 1));
           const retryAfter = extractRetryAfterMs(err);
-          const delay = Math.max(retryAfter, exp);
+          const delay = network ? cfg.networkWaitsMs[attempt - 1] : Math.max(retryAfter, exp);
           if (is429) {
             cooldownUntil = Math.max(cooldownUntil, Date.now() + delay);
           }
@@ -330,13 +353,15 @@ async function boundInvoke(entry, invoke, op, account, item, taintedTabs = null)
     }
   }
   const tainted = taintedTabs || new Set();
-  let sawSwitch = false;
+  let sawSwitch = false,
+    failure = null;
   for (const tab of entry.tabs) {
     if (tainted.has(tab.id)) continue;
     let current;
     try {
       current = await invoke(tab, "identify");
-    } catch {
+    } catch (error) {
+      failure = error;
       continue;
     }
     if (current !== account) {
@@ -346,7 +371,34 @@ async function boundInvoke(entry, invoke, op, account, item, taintedTabs = null)
     }
     return invoke(tab, op, account, item);
   }
-  throw Error(sawSwitch ? "Account switched" : "Account is no longer available");
+  if (sawSwitch) throw Error("Account switched");
+  // Keep the real cause: a network or rate-limit error must stay retryable.
+  if (failure && isRetryableError(failure)) throw failure;
+  throw Error("Account is no longer available" + (failure?.message ? " (" + failure.message + ")" : ""));
+}
+
+// A 429 pauses that one account. The state survives restarts when `save` persists it.
+function createCooldowns(state = {}, save = () => {}) {
+  return {
+    until(key) {
+      return state[key]?.until > Date.now() ? state[key].until : 0;
+    },
+    start(key, error) {
+      const hits = (state[key]?.hits || 0) + 1;
+      const backoff = Math.min(600000, 30000 * 2 ** Math.min(hits - 1, 5));
+      state[key] = { hits, until: Date.now() + Math.max(backoff, extractRetryAfterMs(error)) };
+      save(state);
+    },
+    clear(key) {
+      if (!state[key]) return;
+      delete state[key];
+      save(state);
+    },
+  };
+}
+
+function cooldownMessage(until) {
+  return "Rate limited. Try again after " + new Date(until).toLocaleTimeString() + ".";
 }
 
 function interleaveByService(entries) {
@@ -410,6 +462,7 @@ async function syncAccounts({
   serviceLimits = null,
   onAccountState = () => {},
   signal = null,
+  cooldowns = null,
 }) {
   if (selected && !accounts.has(selected)) throw Error("Unknown account selection");
   const rawQueue = [];
@@ -474,6 +527,8 @@ async function syncAccounts({
 
     const failures = new Map();
     try {
+      const pausedUntil = cooldowns?.until(key);
+      if (pausedUntil) throw Error(cooldownMessage(pausedUntil));
       do {
         if (signal?.aborted) throw Error("Cancelled");
         const report = await syncBatch({
@@ -482,6 +537,7 @@ async function syncAccounts({
           invoke: (...a) => boundInvoke(entry, invoke, ...a, taintedTabs),
           send,
           restart,
+          label: entry.label || "",
           limit: 3,
           failures,
           fileLimit: fn => fileSem(fn),
@@ -499,6 +555,7 @@ async function syncAccounts({
               fileBytes: r.fileBytes || 0,
               fileTotalBytes: r.fileTotalBytes || 0,
               error: null,
+              ...(r.warning ? { warning: r.warning } : {}),
             });
             progress(entry, r, totals, results);
           },
@@ -512,6 +569,7 @@ async function syncAccounts({
         restart = false;
       } while (!lastReport.prepared);
       if (failures.memory) throw Error("Chats prepared. Memory sync failed: " + failures.memory);
+      cooldowns?.clear(key);
 
       results.push({ key, ok: true, totals: accTotals });
       onAccountState(key, {
@@ -526,6 +584,8 @@ async function syncAccounts({
         error: null,
       });
     } catch (err) {
+      // The pause notice itself must not lengthen the pause.
+      if (isRateLimitError(err) && !cooldowns?.until(key)) cooldowns?.start(key, err);
       const errorMsg = err?.message || "Sync failed";
       results.push({ key, ok: false, error: errorMsg });
       onAccountState(key, {
@@ -557,6 +617,7 @@ async function syncMemoryAccounts({
   serviceLimits = null,
   onAccountState = () => {},
   signal = null,
+  cooldowns = null,
 }) {
   if (selected && !accounts.has(selected)) throw Error("Unknown account selection");
   const rawQueue = [];
@@ -618,6 +679,8 @@ async function syncMemoryAccounts({
     });
 
     try {
+      const pausedUntil = cooldowns?.until(key);
+      if (pausedUntil) throw Error(cooldownMessage(pausedUntil));
       const mem = await limiter.run(
         () => boundInvoke(entry, invoke, "memory", entry.account, undefined, taintedTabs),
         "memory",
@@ -640,6 +703,7 @@ async function syncMemoryAccounts({
         error: null,
       });
     } catch (err) {
+      if (isRateLimitError(err) && !cooldowns?.until(key)) cooldowns?.start(key, err);
       const errorMsg = err?.message || "Memory sync failed";
       results.push({ key, ok: false, error: errorMsg });
       onAccountState(key, {

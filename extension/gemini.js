@@ -1,4 +1,9 @@
-async function gemini(op, expected, id) {
+async function gemini(op, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return gemini(op, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   const check = v => {
     if (!v) throw Error("Unsupported Gemini response");
   };
@@ -135,7 +140,7 @@ async function gemini(op, expected, id) {
     rows = new Map();
   do {
     const previous = JSON.stringify(cursor);
-    check(!visited.has(previous) && visited.size < 200);
+    check(!visited.has(previous) && visited.size < 5000);
     visited.add(previous);
     if (op === "list") {
       const page = await rpc("MaZiqc", cursor === null ? [20] : [20, cursor]);
@@ -145,7 +150,8 @@ async function gemini(op, expected, id) {
           Array.isArray(row) && typeof row[0] === "string" && row[0].startsWith("c_") && typeof row[1] === "string",
         );
         const at = toMs(row[5]);
-        rows.set(row[0], at === null ? { id: row[0], title: row[1] } : { id: row[0], title: row[1], at });
+        // row[5] is the last activity, so an unchanged chat need not be read again.
+        rows.set(row[0], at === null ? { id: row[0], title: row[1] } : { id: row[0], title: row[1], at, revision: String(at) });
       }
       cursor = checkCursor(page[1]);
     } else {

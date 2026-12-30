@@ -3,7 +3,7 @@
 use crate::model::{Result, sha256_hex};
 use crate::store::Store;
 use crate::time::stamp;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -66,6 +66,15 @@ pub fn run(store: &mut Store) -> Result<usize> {
             }
         }
 
+        // Only a verified address the site reported; unknown stays empty.
+        let email: String = tx
+            .query_row(
+                "SELECT email FROM account_email WHERE service=? AND account=?",
+                params![service, account],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
         let initial = number;
         let header = |number: i64| {
             let suffix = if number > 1 {
@@ -76,7 +85,7 @@ pub fn run(store: &mut Store) -> Result<usize> {
             // Unknown values stay empty: nothing is guessed.
             format!(
                 "{RULE}\nCONVERSATION: {title}{suffix}\nConversation ID: {native_id}\nProvider: {service}\n\
-             Service: {service}\nAccount ID: {account}\nStarted: {}\nLast message: {}\n\
+             Service: {service}\nGmail: {email}\nAccount ID: {account}\nStarted: {}\nLast message: {}\n\
              Timezone: Asia/Ulaanbaatar\nFiles:\n{listing}{RULE}\n",
                 stamp(started),
                 stamp(last)

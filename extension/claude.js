@@ -1,5 +1,10 @@
 // Runs in the selected Claude tab. Never export the bootstrap response or credentials.
-async function claude(operation, expected, id) {
+async function claude(operation, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return claude(operation, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   if (location.origin !== "https://claude.ai") throw Error("origin");
   const assert = (ok, msg = "Unrecognized Claude response") => {
     if (!ok) throw Error(msg);

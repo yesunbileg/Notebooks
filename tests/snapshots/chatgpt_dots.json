@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "service": "chatgpt_dots",
+  "account": "user/acct",
+  "id": "dot_1",
+  "title": "dots",
+  "sourceCount": 1,
+  "messages": [
+    {
+      "id": "d1",
+      "parent": null,
+      "role": "user",
+      "at": 1798361940000,
+      "text": "Hey"
+    }
+  ],
+  "refs": [],
+  "files": 0
+}

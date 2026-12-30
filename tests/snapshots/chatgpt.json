@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "service": "chatgpt",
+  "account": "acct",
+  "id": "c0000000-0000-4000-8000-000000000000",
+  "title": "chatgpt",
+  "sourceCount": 3,
+  "messages": [
+    {
+      "id": "q",
+      "parent": "root",
+      "role": "user",
+      "at": 1798361940000,
+      "text": "Hello",
+      "hasFile": false,
+      "model": null,
+      "effort": null
+    },
+    {
+      "id": "a",
+      "parent": "q",
+      "role": "assistant",
+      "at": 1798361941000,
+      "text": "Hi",
+      "hasFile": false,
+      "model": "fixture",
+      "effort": null
+    }
+  ],
+  "refs": [],
+  "files": 0
+}

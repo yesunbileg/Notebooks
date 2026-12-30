@@ -1,7 +1,12 @@
 // Runs in the selected ChatGPT tab for Dots chats, account identity, and Dot instructions.
 // Never export, log, or store session cookies or access tokens.
 // Fails closed cleanly when the Dots endpoint is not enabled on the current account (404).
-async function chatgpt_dots(operation, expected, id) {
+async function chatgpt_dots(operation, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return chatgpt_dots(operation, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   if (location.origin !== "https://chatgpt.com") throw Error("origin");
   const assert = (ok, msg = "Unrecognized ChatGPT Dots response") => {
     if (!ok) throw Error(msg);
@@ -74,7 +79,12 @@ async function chatgpt_dots(operation, expected, id) {
   const label = typeof session.user?.email === "string" ? session.user.email : "";
 
   if (operation === "identify") return key;
-  if (operation === "account-info") return { id: key, label };
+  if (operation === "account-info") {
+    // Offered only where the Dots endpoint exists and lists something.
+    const probe = await get("/backend-api/dots?limit=1", [404, 405]);
+    const found = Array.isArray(probe) ? probe : probe?.items;
+    return { id: key, label, hasContent: Array.isArray(found) && found.length > 0 };
+  }
   assert(key === expected, "Account mismatch");
 
   const recheckAccount = async () => {

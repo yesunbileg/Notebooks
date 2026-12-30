@@ -3,7 +3,7 @@
 use crate::build::write_atomic;
 use crate::model::{Conversation, Result, sha256_hex, title_from};
 use crate::store::{Counts, Store, private_dir};
-use crate::{agy, codex, opencode};
+use crate::{agy, codex, memory, opencode};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -167,7 +167,7 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let read = fs::read(&path).map_err(Into::into).and_then(|bytes| {
             keep_raw(&raw_dir, &snap, &bytes)?;
-            codex::parse(&codex::decode(&path, &bytes)?)
+            codex::parse(&codex::decode(&path, bytes)?)
         });
         extract_uuids(&name, &mut name_uuids);
         names.push(name.into_owned());
@@ -228,8 +228,12 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
             })
         })
         .collect();
-    let recovered = codex::prompts(&home, &lost)?;
-    let empty = lost.len() - recovered.len();
+    // The prompt history is a fallback: if it fails, the sessions found above are still saved.
+    let recovered = codex::prompts(&home, &lost).unwrap_or_else(|e| {
+        report.fail("Codex prompt history", e);
+        Vec::new()
+    });
+    let empty = lost.len().saturating_sub(recovered.len());
     if !recovered.is_empty() {
         println!(
             "Codex threads with only your prompts left: {}",
@@ -279,6 +283,10 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
         }
         report.save(store, &format!("codex thread {id}"), Ok(Some(conversation)));
     }
+    // A missing home means nothing to read, not that the memory was deleted.
+    if home.is_dir() {
+        memory::sync_local(store, "codex", "local", &codex::memory(&home)?)?;
+    }
     Ok(())
 }
 
@@ -321,16 +329,21 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
             if !path.try_exists()? || path.is_symlink() {
                 continue;
             }
-            let parsed = fs::read_to_string(&path)
+            let mut damaged = Vec::new();
+            let parsed = fs::read(&path)
                 .map_err(Into::into)
                 .and_then(|raw| {
                     let name = if path.starts_with(&live_brain) {
                         format!("{id}.jsonl")
                     } else {
-                        format!("{id}.{}.jsonl", &sha256_hex(raw.as_bytes())[..12])
+                        format!("{id}.{}.jsonl", &sha256_hex(&raw)[..12])
                     };
-                    keep_raw(&raw_dir, &name, raw.as_bytes())?;
+                    keep_raw(&raw_dir, &name, &raw)?;
                     agy::parse(&id, &raw)
+                })
+                .map(|parsed| {
+                    damaged = parsed.damaged;
+                    parsed.conversation
                 })
                 .map(|chat| {
                     chat.and_then(|mut c| {
@@ -340,6 +353,12 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
                     })
                 });
             report.save(store, &format!("agy conversation {id}"), parsed);
+            for line in damaged {
+                report.fail(
+                    &format!("agy conversation {id} (other lines imported)"),
+                    line,
+                );
+            }
         }
     }
     Ok(())
@@ -384,13 +403,26 @@ fn sync_opencode(store: &mut Store, report: &mut Report) -> Result<()> {
     let mut databases = vec![data.join("opencode/opencode.db")];
     databases.append(&mut backups);
 
-    // The live database, then newer backups, win: an old copy never overwrites a session.
+    // Databases before the older JSON files, live before backups: an old copy never
+    // overwrites a session.
     let mut seen = HashSet::new();
-    for database in databases.iter().filter(|path| path.exists()) {
-        for (id, parsed) in opencode::read(database)? {
+    let mut save = |store: &mut Store, report: &mut Report, sessions: opencode::Sessions| {
+        for (id, parsed) in sessions {
             if seen.insert(id.clone()) {
                 report.save(store, &format!("opencode session {id}"), parsed);
             }
+        }
+    };
+    for database in databases.iter().filter(|path| path.exists()) {
+        match opencode::read(database) {
+            Ok(sessions) => save(store, report, sessions),
+            Err(e) => report.fail(&database.display().to_string(), e),
+        }
+    }
+    for root in databases.iter().filter_map(|path| path.parent()) {
+        match opencode::read_files(root) {
+            Ok(sessions) => save(store, report, sessions),
+            Err(e) => report.fail(&root.display().to_string(), e),
         }
     }
     Ok(())

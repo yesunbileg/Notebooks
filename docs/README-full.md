@@ -8,9 +8,13 @@ Personal AI Archive & NotebookLM System. Rust CLI and browser adapters.
     target/release/notebooks build    # writes new chat parts to ~/Memory/.data/outbox
     target/release/notebooks pack
     target/release/notebooks status
+    target/release/notebooks verify   # compares the database with every file it names
 
 Archived sessions, Codex backups and recovery copies, and OpenCode backup
-databases are read too.
+databases are read too. OpenCode is read from the 2.x and 1.x databases and from
+the older `storage/` and `project/<name>/storage/` JSON files; a database wins
+over JSON for the same session. Codex `AGENTS.md`, `AGENTS.override.md`,
+`memories/` and `memories_v2/` are saved as Codex memory, so they reach NB Memory.
 
 For missing Codex rollouts, history recovery keeps available messages and command execution metadata (ID, timestamp, status, exit code and duration). Activity alone does not suppress prompt recovery. Command arguments and output are excluded. Agy inputs ending in its explicit truncation notice retain that notice. Other unterminated inputs still fail.
 
@@ -19,7 +23,10 @@ Sources: `$CODEX_HOME` (default `~/.codex`), `$AGY_HOME`
 `$XDG_DATA_HOME/opencode/opencode.db` (default `~/.local/share`).
 
 Unknown data is reported as `Failed` and skipped, never guessed.
-A Codex line torn by a crash is skipped with a warning.
+A Codex or Agy line torn by a crash, even inside a character, is skipped with a
+warning. Another damaged Agy line is reported as `Failed` and the other lines
+are still imported. File names too long for the file system are shortened on
+disk; the database and documents keep the full name.
 
 ## Local archive
 
@@ -39,8 +46,9 @@ message links to its first part. Continuations follow in numeric part order.
 All parts of a conversation commit together. Use the part table as the inventory.
 Pending means unbuilt locally. No network publication is performed.
 
-Missing coverage includes encrypted agent payloads, legacy OpenCode tables
-and sources whose original messages are no longer stored.
+Missing coverage includes encrypted agent payloads and sources whose original
+messages are no longer stored. The older OpenCode layouts are tested with
+constructed data that follows the upstream schema, not with a real old install.
 
 ## Manual browser import
 
@@ -57,11 +65,12 @@ use the sources selected when you start. If a selected source is no longer
 available, refresh before trying again.
 
 Default discovery includes Claude, ChatGPT, Gemini and AI Studio.
+ChatGPT Dots appears only when its endpoint exists and lists an item.
 Claude Duet appears only when an active or archived conversation explicitly
 identifies its platform as DUET or CLAUDE_DUET. Codex Web requires a listed
-task. A shared login alone does not add either service to Sync all. The experimental ChatGPT Dots adapter requires
-`includeExperimental: true` in discovery options. Availability depends
-on the live account and verified capabilities.
+task. A shared login alone does not add these services to Sync all. The Dots
+endpoint returned 404 on the only live account probed, so its response shape is
+unverified and an unknown shape stops that source.
 All open tabs in this Brave profile are discovered, including native containers.
 Requests execute in each selected tab's MAIN world, never in a shared/default cookie jar.
 Accounts are grouped by service and verified Account ID (Claude includes organization ID).
@@ -72,7 +81,14 @@ an unknown response stops only the affected account, and Resume continues its pe
 Closed containers/accounts are not discovered until an authenticated supported tab is open.
 All reuses acknowledged chats when the provider reports the same update
 revision and title. Unversioned chats are fetched again. An unreadable chat
-remains pending while the extension processes the rest of that account.
+remains pending while the extension processes the rest of that account, and
+the chats that did import are still prepared. This includes a chat the native
+host rejects. A locked or damaged archive or a full disk still stops the batch.
+Network failures are retried twice. A 429 pauses that account only; the pause is
+stored and grows from 30 seconds to 10 minutes. If at least 10 and more than a
+fifth of the previously listed chats disappear, the popup warns; nothing is
+deleted. Gemini and AI Studio chats with an unchanged last-activity time are not
+read again.
 Resume retries pending chats. If memory failed separately, use Memory to retry.
 Separate browser profiles require their own installed extension and manual sync.
 The Memory button syncs supported memory without chat import. Claude/Duet
@@ -125,25 +141,31 @@ Prepared means local only. See [STAGE2.md](../STAGE2.md) for external verificati
 ## Google publication status
 
 The Node modules export `publish(state)`, `saveDoc(state)` and `notebook(state)`.
-The old Playwriter script entry points have been removed. Production publication
-is blocked until an authorized browser-free session provider is available.
-These modules never open a browser or provision credentials.
+They never open a browser. The session provider is `session.mjs`, which keeps
+the Google cookies in the Linux Secret Service (`secret-tool`):
 
-The caller supplies `repoDir`, `archiveRoot`, `googleAccount`, `notebookId`
-and a trusted in-memory `direct` client from `directSession` in direct.mjs.
-Its required provider callbacks are:
+    node session.mjs store <account>              # cookie header or JSON on stdin
+    node session.mjs check <account>
+    node session.mjs list <account>
+    node session.mjs publish <account> <notebook>
 
-- `authorizedFetch(url, init, account)` performs authenticated HTTPS for the
-  bound account. Respect redirect limits and never log signed URLs or headers.
-- `notebook(account)` returns the current verified NotebookLM session context
-  in memory. Account mismatch stops publication.
-- `document(id, account)` returns a fresh document snapshot containing
-  `id`, `docs-pid`, model `chunks` and the session-bound `saveUrl`.
+The popup button "Save Google session to keyring" stores the same entry. The
+extension needs access to `google.com`, including cookies without `Secure`.
+Reload the extension and accept the new permission after updating.
 
-No provider ships with this checkout. Never put credentials into project
-files or arguments. The 24-pack replay and 50-source rollover tests use
-synthetic HTTP responses and real Rust receipts. Live qualification is
-required for the provider, creation redirect and response shapes.
+Publication is run by hand with Node and is **not yet qualified against the
+real services**. Automated tests use synthetic HTTP responses and real Rust
+receipts. Cookie separation between Brave containers is also unverified;
+`session.mjs check` rejects a session that belongs to another account.
+
+`session.mjs` passes `directSession` from direct.mjs to the publisher, with
+`authorizedFetch`, `notebook` and `document` callbacks. A caller may supply its
+own provider with the same three callbacks. Never log cookies or signed URLs,
+and never put credentials into project files or arguments.
+
+After publication the source count is recorded in the archive and the popup
+reads it through the native host. Compaction merges small owned sources up to
+450,000 words.
 
 Manual publication follows verified destinations and rolls over automatically
 at 50 sources. At 48–49 sources it tries compaction and protects reserved slots.
@@ -190,8 +212,8 @@ parts of at most 500,000 words and 1,000,000 UTF-16 units each. It reserves two 
 next pack. Output includes private text and is always unverified until
 a separate publisher performs remote read-back. No Google requests occur.
 
-The Brave popup reads cached NotebookLM capacity only. No NotebookLM tab
-permission is requested. Gemini and AI Studio attachment metadata is counted
+The Brave popup reads recorded NotebookLM capacity only. No NotebookLM tab
+is queried. Gemini and AI Studio attachment metadata is counted
 under filesPending for the current import, separately from verified bytes.
 
 ### Attachment labels in local publication packs
@@ -202,3 +224,15 @@ the archived message to the outbox and emits the Gemini filename or Drive
 reference instead of its internal error details. A Drive reference is not
 a verified file hash. Missing file IDs stay blank. Already bound Google
 documents remain immutable. Unknown AI Studio timestamps render as blank.
+
+## Tests and upstream formats
+
+    cargo build --release --locked && cargo test --release --locked
+    node --test tests/*.mjs
+
+`tests/snapshots.mjs` (web adapters) and the `local_adapters` Rust test compare
+normalized output with `tests/snapshots/`. Set `UPDATE_SNAPSHOTS=1` after an
+intended change. `.github/workflows/format-watch.yml` runs
+`node scripts/format-watch.mjs` weekly and fails when Codex or OpenCode add or
+remove a record, part, message or table name. Agy is closed source and is not
+covered.

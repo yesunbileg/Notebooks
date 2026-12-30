@@ -181,7 +181,7 @@ test("ai_studio adapter lists with pagination, reads chunks/fileMeta, fails clos
     const replay = await syncCtx.syncBatch({
       service: "ai_studio",
       account: acct,
-      invoke: (op, a, item) => aiStudio(op, a, item),
+      invoke: (op, a, item) => (assert.notEqual(op, "read", "unchanged chat read again"), aiStudio(op, a, item)),
       send,
       restart: true,
       limit: 10,
@@ -189,7 +189,8 @@ test("ai_studio adapter lists with pagination, reads chunks/fileMeta, fails clos
     assert.equal(replay.prepared, true);
     assert.equal(replay.new, 0);
     assert.equal(replay.changed, 0);
-    assert.equal(replay.skipped, 3);
+    assert.equal(replay.skipped, 0);
+    assert.equal(replay.done, replay.total);
     deleted = true;
     const shorter = await aiStudio("read", acct, { id: "prompts/abc123", title: "Test Prompt" });
     assert.deepEqual(shorter.messages.map(m => m.id), read.messages.slice(1).map(m => m.id));

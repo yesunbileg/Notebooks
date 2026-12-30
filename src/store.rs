@@ -3,6 +3,7 @@
 use crate::model::{Conversation, Result, sha256_hex};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -63,6 +64,16 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const MIGRATION_6: &str = "BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS account_email(
+    service TEXT NOT NULL, account TEXT NOT NULL, email TEXT NOT NULL,
+    PRIMARY KEY(service, account)
+) WITHOUT ROWID;
+PRAGMA user_version = 6;
+COMMIT;";
+
+const SUMM_SKILL: &str = include_str!("summ_skill.md");
+
 const MIGRATION_5: &str = "BEGIN IMMEDIATE;
 CREATE INDEX IF NOT EXISTS message_conv_seq ON message(conversation_id, seq);
 CREATE TABLE IF NOT EXISTS branch_edge(
@@ -112,6 +123,18 @@ impl Store {
             .create(true)
             .mode(0o600)
             .open(root.join(".data/archive.sqlite"))?;
+        // Written once; a user's edits are kept.
+        private_dir(&root.join("skills/summ"))?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("skills/summ/SKILL.md"))
+        {
+            Ok(mut file) => file.write_all(SUMM_SKILL.as_bytes())?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
         Self::open(root)
     }
 
@@ -171,7 +194,7 @@ impl Store {
                 db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?;
                 version = 1;
             }
-            1..=5 => {}
+            1..=6 => {}
             v => return Err(format!("unknown archive version {v}").into()),
         }
         if version == 1 {
@@ -197,6 +220,10 @@ impl Store {
         }
         if version == 4 {
             db.execute_batch(MIGRATION_5)?;
+            version = 5;
+        }
+        if version == 5 {
+            db.execute_batch(MIGRATION_6)?;
         }
         Ok(Self {
             db,

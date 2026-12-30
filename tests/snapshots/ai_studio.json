@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "service": "ai_studio",
+  "account": "123456789012345678901",
+  "id": "prompts/p1",
+  "title": "ai_studio",
+  "sourceCount": 2,
+  "messages": [
+    {
+      "id": "ch_ef5021c62e43f2c4915130c9f50df079834116ce7356a2c47a116f2054a1a4a0_0",
+      "role": "user",
+      "at": 1798361940000,
+      "text": "Prompt"
+    },
+    {
+      "id": "ch_67c90560fcd07efc6948b6afcbc3b3398eae3574bb7ba8d7f73ad64b61451cdd_0",
+      "role": "assistant",
+      "at": 1798361940000,
+      "text": "Answer",
+      "parent": "ch_ef5021c62e43f2c4915130c9f50df079834116ce7356a2c47a116f2054a1a4a0_0",
+      "model": "models/fixture"
+    }
+  ],
+  "files": 0
+}

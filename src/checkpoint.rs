@@ -88,6 +88,16 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             q.query_map(params![service, account], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<HashSet<_>>>()?
         };
+        // Many chats vanishing at once usually means a broken list or the wrong account.
+        // Nothing is deleted from the archive; the user is only told.
+        let listed: Vec<String> = tx
+            .prepare("SELECT cid FROM web_sync_item i JOIN web_sync_run r ON i.run=r.id WHERE r.service=? AND r.account=?")?
+            .query_map(params![service, account], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let missing = listed
+            .iter()
+            .filter(|id| !seen.contains(id.as_str()))
+            .count();
         tx.execute(
             "DELETE FROM web_sync_run WHERE service=? AND account=?",
             params![service, account],
@@ -111,7 +121,11 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             )?;
         }
         tx.commit()?;
-        return snapshot(&s.db, service, account, v);
+        let mut state = snapshot(&s.db, service, account, v)?;
+        if missing >= 10 && missing * 5 > listed.len() {
+            state["missing"] = json!({"missing":missing,"previous":listed.len()});
+        }
+        return Ok(state);
     }
     let run = v["run"].as_i64().ok_or("missing run")?;
     if s.db
@@ -134,9 +148,13 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
                 |_| Ok(()),
             )?;
         }
+        // A chat read while an answer was still empty loses its revision, so it is read again.
         if s.db.execute(
-            "UPDATE web_sync_item SET done=1 WHERE run=? AND cid=?",
-            params![run, id],
+            "UPDATE web_sync_item SET done=1,
+             descriptor=CASE WHEN ?3 AND json_type(descriptor)='object'
+                 THEN json_remove(descriptor,'$.revision') ELSE descriptor END
+             WHERE run=?1 AND cid=?2",
+            params![run, id, v["volatile"] == true],
         )? != 1
         {
             return Err("unknown chat".into());

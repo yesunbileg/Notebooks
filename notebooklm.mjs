@@ -13,7 +13,9 @@ export async function notebook(state) {
   const MAX_SOURCES = 50;
   const RESERVED_SLOTS = 2; // Keep room for NB Memory and compaction merge.
   const MAX_WORDS = 500_000;
-  const MAX_UNITS = 1_000_000;
+  const MAX_UNITS = 1_000_000; // Google Docs limit; also used for memory and rollover parts.
+  // A pasted NotebookLM source is limited by words and size, not by the Docs limit.
+  const MAX_SOURCE_BYTES = 200_000_000;
   const countWords = (s) => (s.match(/\S+/g) || []).length;
   const COMPACT_TARGET_WORDS = 450_000;
   const SUMM_PART_TARGET_WORDS = 450_000;
@@ -172,7 +174,7 @@ export async function notebook(state) {
         return false;
       };
       const addTextVerified = async (nbId, partTitle, body, exact = false) => {
-        if (!body.trim() || body.length > MAX_UNITS || countWords(body) > MAX_WORDS)
+        if (!body.trim() || new TextEncoder().encode(body).length > MAX_SOURCE_BYTES || countWords(body) > MAX_WORDS)
           throw Error("Invalid text source size");
         const added = await rpc(
           "izAoDd",
@@ -388,7 +390,7 @@ export async function notebook(state) {
           if (item.words >= COMPACT_TARGET_WORDS) continue;
           const piece = "=== SOURCE: " + item.title + " (" + item.id + ") ===\n" + item.fullText;
           const candidateBody = mergedBody ? mergedBody + "\n\n" + piece : piece;
-          if (candidateBody.length > MAX_UNITS) continue;
+          if (new TextEncoder().encode(candidateBody).length > MAX_SOURCE_BYTES) continue;
           const candidateWords = totalWords + countWords(piece);
           if (candidateWords <= COMPACT_TARGET_WORDS) {
             picked.push(item);

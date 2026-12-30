@@ -40,7 +40,7 @@ const PROVIDERS = {
       name: "ChatGPT Dots",
       key: "chatgpt_dots",
       func: chatgpt_dots,
-      experimental: true,
+      requiresContent: true,
       capabilities: { memory: true, files: false, fileBytes: false },
     },
     {
@@ -79,9 +79,11 @@ async function invokeTab(tab, op, key = null, id = null) {
     target: { tabId: tab.id },
     world: "MAIN",
     func: tab.provider.func,
-    args: [op, key, id],
+    args: [op, key, id, true],
   });
-  if (res?.result == null) throw Error("Unexpected response");
+  const failed = res?.result?.__nbError;
+  if (failed) throw Object.assign(Error(failed.message), failed);
+  if (res?.result == null) throw Error(res?.error?.message || "Unexpected response");
   return res.result;
 }
 // Persistent queued native-messaging port (reuses one Rust process across frames).
@@ -236,8 +238,36 @@ async function hydrateState() {
   currentState.concurrency = await getSavedConcurrency();
   return currentState;
 }
+const COOLDOWN_KEY = "nbCooldowns";
+async function loadCooldowns() {
+  let state = {};
+  try {
+    state = (await chrome.storage.local.get(COOLDOWN_KEY))[COOLDOWN_KEY] || {};
+  } catch {}
+  return createCooldowns(state, next => chrome.storage.local.set({ [COOLDOWN_KEY]: next }).catch(() => {}));
+}
+
 // Capacity is informational only. Never query a Google tab for publication state.
 async function fetchNotebookLmStatus() {
+  // The publisher records the fill level in the archive; older storage keys are the fallback.
+  try {
+    const host = await sendNative({ version: 1, op: "notebook-status" });
+    if (host?.ok === true && Number.isInteger(host.sourceCount))
+      return {
+        ok: true,
+        live: false,
+        title: host.title || "",
+        sourceCount: host.sourceCount,
+        maxSources: NBLM_MAX_SOURCES,
+        reservedSlots: NBLM_RESERVED_SLOTS,
+        freeSlots: Math.max(0, NBLM_MAX_SOURCES - host.sourceCount),
+        usableSlots: Math.max(0, NBLM_MAX_SOURCES - NBLM_RESERVED_SLOTS - host.sourceCount),
+        updatedAt: host.updatedAt || 0,
+      };
+  } catch {}
+  finally {
+    if (!runningPromise) closeNativeWhenIdle();
+  }
   const s = await chrome.storage.local.get([
     "nblmSourceCount",
     "nblmMaxSources",
@@ -318,6 +348,7 @@ async function runBackgroundJob({ mode, selected = "", selectedKeys, concurrency
   };
   runningPromise = (async () => {
     try {
+      const cooldowns = await loadCooldowns();
       if (mode === "memory") {
         const results = await syncMemoryAccounts({
           accounts,
@@ -326,6 +357,7 @@ async function runBackgroundJob({ mode, selected = "", selectedKeys, concurrency
           send: sendNative,
           concurrency: effectiveConcurrency,
           onAccountState,
+          cooldowns,
         });
         const ok = results.filter(r => r.ok);
         const rev = ok.reduce((n, r) => n + (r.revisions || 0), 0);
@@ -353,6 +385,7 @@ async function runBackgroundJob({ mode, selected = "", selectedKeys, concurrency
           syncBatch,
           concurrency: effectiveConcurrency,
           onAccountState,
+          cooldowns,
           progress: (_entry, _r, t) => {
             currentState.totals = { ...t };
             scheduleSave(false);
@@ -428,7 +461,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           throw Error("Open a signed-in Gemini or AI Studio tab first");
         }
         const tab = target.tabs?.[0];
-        const storeOpt = tab?.cookieStoreId ? { storeId: tab.cookieStoreId } : {};
+        // Read the cookie store that holds this very tab, not the default one.
+        const storeId = tab?.cookieStoreId ||
+          (await chrome.cookies.getAllCookieStores?.())?.find(s => s.tabIds?.includes(tab?.id))?.id;
+        const storeOpt = storeId ? { storeId } : {};
         const merged = new Map();
         const queries = [
           { domain: "google.com", ...storeOpt },

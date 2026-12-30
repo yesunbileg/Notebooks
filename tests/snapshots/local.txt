@@ -1,0 +1,63 @@
+========================================
+CONVERSATION: Build it
+Conversation ID: snapshot-agy
+Provider: agy
+Service: agy
+Gmail: 
+Account ID: local
+Started: 2026-12-27-17-00
+Last message: 2026-12-27-17-00
+Timezone: Asia/Ulaanbaatar
+Files:
+========================================
+
+[2026-12-27-17-00] USER
+Build it
+
+[2026-12-27-17-00] AI (Model: fixture-model, Effort: )
+Done
+
+========================================
+END CONVERSATION
+========================================
+CONVERSATION: OpenCode snapshot
+Conversation ID: ses_snapshot
+Provider: opencode
+Service: opencode
+Gmail: 
+Account ID: local
+Started: 2026-12-27-17-00
+Last message: 2026-12-27-17-00
+Timezone: Asia/Ulaanbaatar
+Files:
+========================================
+
+[2026-12-27-17-00] USER
+List files
+
+[2026-12-27-17-00] AI (Model: fixture-model, Effort: max)
+Two files
+
+========================================
+END CONVERSATION
+========================================
+CONVERSATION: Асуулт[image]
+Conversation ID: snapshot-codex
+Provider: codex
+Service: codex
+Gmail: 
+Account ID: local
+Started: 2026-12-27-16-59
+Last message: 2026-12-27-16-59
+Timezone: Asia/Ulaanbaatar
+Files:
+========================================
+
+[2026-12-27-16-59] USER
+Асуулт[image]
+
+[2026-12-27-16-59] AI (Model: fixture-model, Effort: high)
+Хариулт
+
+========================================
+END CONVERSATION

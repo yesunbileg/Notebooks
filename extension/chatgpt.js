@@ -1,5 +1,10 @@
 // Only the selected authenticated ChatGPT account. No session values leave this function.
-async function chatgpt(op, expected, id) {
+async function chatgpt(op, expected, id, envelope) {
+  // chrome.scripting.executeScript loses thrown errors; hand them back as data.
+  if (envelope)
+    return chatgpt(op, expected, id).catch(e => ({
+      __nbError: { name: e?.name, message: String(e?.message || e), status: e?.status, code: e?.code, retryAfterMs: e?.retryAfterMs },
+    }));
   const check = (v, reason) => {
     if (!v) throw Error(reason ? "Unrecognized ChatGPT response: " + reason : "Unrecognized ChatGPT response");
   };

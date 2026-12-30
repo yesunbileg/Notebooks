@@ -449,6 +449,7 @@ test("direct private HTTP publishes 24 packs with exact readback and zero duplic
     await assert.rejects(publish({ ...opts, direct: null }), /Authenticated direct/);
     assert.equal(writes, 0);
     const first = await publish(opts);
+    assert.equal(first.statusRecorded, true);
     assert.equal(first.attached.length, 24);
     assert.deepEqual([...docs.values()], texts);
     assert.equal(writes, 72);

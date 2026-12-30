@@ -9,7 +9,7 @@ use std::{collections::HashSet, fs, path::Path};
 
 pub fn allowed_kinds(service: &str) -> Option<&'static [&'static str]> {
     match service {
-        "claude" | "claude_duet" => Some(&["instructions", "memory"]),
+        "claude" | "claude_duet" | "codex" => Some(&["instructions", "memory"]),
         "chatgpt" => Some(&["saved_memory", "saved_memory_legacy", "custom_instructions"]),
         "chatgpt_dots" => Some(&["dot_instructions"]),
         "chatgpt_codex" => Some(&["codex_instructions"]),
@@ -52,9 +52,21 @@ pub fn save(root: &Path, service: &str, v: &Value) -> Result<Value> {
     }
 
     let mut store = Store::open_writer(root)?;
+    let changed = record(&mut store, service, account, &incoming)?;
+    let manifest = rebuild_active(&store, root)?;
+    Ok(json!({"ok":true,"revisions":changed,"parts":manifest.len()}))
+}
+
+/// A new revision per changed body; nothing is overwritten.
+fn record(
+    store: &mut Store,
+    service: &str,
+    account: &str,
+    incoming: &[(&str, &str)],
+) -> Result<usize> {
     let tx = store.db.transaction()?;
     let mut changed = 0;
-    for (kind, body) in incoming {
+    for &(kind, body) in incoming {
         let sha = sha256_hex(body.as_bytes());
         changed += tx.execute(
             "INSERT INTO memory_revision(service,account,kind,body,sha)
@@ -64,9 +76,32 @@ pub fn save(root: &Path, service: &str, v: &Value) -> Result<Value> {
         )?;
     }
     tx.commit()?;
+    Ok(changed)
+}
 
-    let manifest = rebuild_active(&store, root)?;
-    Ok(json!({"ok":true,"revisions":changed,"parts":manifest.len()}))
+/// Memory read from local files with the archive already open. An empty body is only
+/// recorded when it replaces earlier content.
+pub fn sync_local(
+    store: &mut Store,
+    service: &str,
+    account: &str,
+    entries: &[(&str, String)],
+) -> Result<()> {
+    let mut incoming = Vec::new();
+    for (kind, body) in entries {
+        let known: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_revision WHERE service=? AND account=? AND kind=?)",
+            params![service, account, kind],
+            |r| r.get(0),
+        )?;
+        if known || !body.is_empty() {
+            incoming.push((*kind, body.as_str()));
+        }
+    }
+    if record(store, service, account, &incoming)? > 0 {
+        rebuild_active(store, &store.root)?;
+    }
+    Ok(())
 }
 
 pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {

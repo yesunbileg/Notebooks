@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "service": "gemini",
+  "account": "123456789012345678901",
+  "id": "c_1",
+  "title": "gemini",
+  "emptyAnswers": 0,
+  "sourceCount": 1,
+  "messages": [
+    {
+      "role": "user",
+      "text": "Асуулт",
+      "id": "r_1/u",
+      "at": 1798361940000
+    },
+    {
+      "role": "assistant",
+      "text": "Хариулт",
+      "id": "r_1/a",
+      "at": 1798361940000,
+      "parent": "r_1/u"
+    }
+  ],
+  "files": 0
+}
