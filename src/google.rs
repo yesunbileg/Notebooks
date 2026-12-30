@@ -78,6 +78,36 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
         return Err("invalid Google account".into());
     }
     let op = field(v, "op")?;
+    if op == "google-session-store" {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let cookies = field(v, "cookies")?;
+        if cookies.is_empty() || cookies.len() > 65536 || cookies.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err("invalid session payload".into());
+        }
+        let mut child = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Notebooks Google Session",
+                "service",
+                "notebooks-google",
+                "account",
+                account,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "secret-tool unavailable")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(cookies.as_bytes()).map_err(|_| "secret-tool write failed")?;
+        }
+        let status = child.wait().map_err(|_| "secret-tool wait failed")?;
+        if !status.success() {
+            return Err("secret-tool store failed".into());
+        }
+        return Ok(json!({"ok":true,"account":account,"stored":true}));
+    }
     // Separate publication queue lock for Google Docs / NotebookLM mutations.
     // Strict lock order: publish.lock -> .data/lock (no deadlock, no sourceCount race).
     let _pub_lock = if op != "google-receipts" && op != "google-preflight" {

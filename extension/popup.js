@@ -1,3 +1,6 @@
+if (typeof chrome !== "undefined" && chrome.runtime?.getManifest && document.getElementById("version")) {
+  document.getElementById("version").textContent = "v" + chrome.runtime.getManifest().version;
+}
 const el = id => document.getElementById(id);
 let discovered = [],
   unavailable = 0;
@@ -5,6 +8,7 @@ function busy(v) {
   el("sync").disabled =
     el("resume").disabled =
     el("memory").disabled =
+    el("session").disabled =
     el("accounts").disabled =
     el("concurrency").disabled =
       v;
@@ -143,6 +147,19 @@ el("concurrency").onchange = () => {
 el("sync").onclick = () => startJob("start");
 el("resume").onclick = () => startJob("resume");
 el("memory").onclick = () => startJob("memory");
+el("session").onclick = async () => {
+  el("session").disabled = true;
+  el("report").textContent = "Capturing Google session…";
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: "capture-session", selected: el("accounts").value });
+    if (!resp?.ok) throw Error(resp?.error || "Session capture failed");
+    el("report").textContent = "Session saved · " + resp.account.slice(0, 8) + "… (" + resp.cookieCount + " cookies → keyring)";
+  } catch (err) {
+    el("report").textContent = "Session failed · " + (err?.message || "unknown error");
+  } finally {
+    el("session").disabled = false;
+  }
+};
 chrome.runtime.onMessage.addListener(msg => {
   if (msg?.type === "nb-state") renderState(msg.state);
 });
