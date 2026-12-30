@@ -153,7 +153,7 @@ export async function notebook(state) {
       const stripWs = (s) =>
         s
           .replace(/^[ \t]*(?:[-*•]+|#+)\s+/gm, "")
-          .replace(/={3,}/g, "")
+          .replace(/^[ \t]*={3,}[ \t]*$/gm, "")
           .replace(/\s+/g, "");
       const verifyFullContent = (expectedText, actualText, fromDoc = false) => {
         const exp = stripWs(expectedText);
@@ -614,7 +614,30 @@ export async function notebook(state) {
           };
         }
         if (targetNotebookId === notebookId) throw Error("Cannot roll over onto the old notebook");
+        // Reserve before creating. A lost response must never trigger a second create.
+        const key = await sha256(JSON.stringify([expected, notebookId]));
+        const stage = path.join(root, ".data", "rollover-" + key);
+        const fingerprint = await sha256(JSON.stringify([coverageSha, parts]));
+        const reserve = (name) => {
+          try {
+            fs.writeFileSync(path.join(stage, name), fingerprint, { flag: "wx", mode: 0o600, flush: true });
+          } catch (err) {
+            if (err.code !== "EEXIST") throw err;
+            throw Error("Unconfirmed rollover write: " + name);
+          }
+        };
+        fs.mkdirSync(stage, { recursive: true, mode: 0o700 });
+        const dest = path.join(stage, "target.json");
         let newNbId = targetNotebookId || null;
+        if (fs.existsSync(dest)) {
+          const prior = JSON.parse(fs.readFileSync(dest, "utf8"));
+          if (prior.fingerprint !== fingerprint || !prior.id || (newNbId && prior.id !== newNbId)) {
+            throw Error("Rollover checkpoint conflict");
+          }
+          newNbId = prior.id;
+        } else if (!newNbId) {
+          reserve("create");
+        }
         if (!newNbId) {
           const created = await rpc(
             "CCqFvf",
@@ -624,8 +647,26 @@ export async function notebook(state) {
           newNbId = typeof created?.[2] === "string" ? created[2] : null;
           if (!newNbId || newNbId === notebookId) throw Error("Failed creating rollover notebook");
         }
+        if (typeof newNbId !== "string" || newNbId === notebookId) throw Error("Invalid rollover target");
+        if (!fs.existsSync(dest)) {
+          fs.writeFileSync(dest, JSON.stringify({ fingerprint, id: newNbId }), {
+            flag: "wx", mode: 0o600, flush: true,
+          });
+        }
+        const target = await getNb(newNbId);
+        if (target.title !== "Summ of " + oldTitle) throw Error("Rollover destination title mismatch");
         const uploadedParts = [];
         for (const p of parts) {
+          const matches = target.sources.filter((source) => source.title === p.title);
+          if (matches.length > 1) throw Error("Duplicate rollover part");
+          if (matches.length) {
+            const sourceId = matches[0].id;
+            const { fullText, words } = await readSource(newNbId, sourceId);
+            if (!verifyFullContent(p.text, fullText)) throw Error("Rollover part content mismatch");
+            uploadedParts.push({ title: p.title, sourceId, words, sha256: await sha256(p.text) });
+            continue;
+          }
+          reserve("part-" + uploadedParts.length);
           const saved = await addTextVerified(newNbId, p.title, p.text);
           uploadedParts.push({ title: p.title, sourceId: saved.sourceId, words: saved.words, sha256: saved.sha256 });
         }

@@ -132,8 +132,16 @@ files or arguments. The 24-pack replay and 50-source rollover tests use
 synthetic HTTP responses and real Rust receipts. Live qualification is
 required for the provider, creation redirect and response shapes.
 
-Set `allowRollover` and `followRollover` to true to enable rollover and
-follow previously verified destinations. The default is to stop at capacity.
+Manual publication follows verified destinations and rolls over automatically
+at 50 sources. At 48–49 sources it tries compaction and protects reserved slots.
+Set `allowRollover: true` for early rollover, `allowRollover: false` to
+stop at capacity or `followRollover: false` to disable receipt traversal.
+A private checkpoint under `.data/rollover-<digest>/` binds the account,
+source notebook and summary to the destination. A retry checks existing
+parts before adding missing ones. If creation returned no ID, reconcile
+the destination and supply the verified `targetNotebookId` to
+`notebook` before retrying publication. Never discard an uncertain write
+to force a retry. Replay checks active Docs and NotebookLM content again.
 During rollover the client reads each non-memory source and runs the Rust
 extractor unless an exact hash has a reviewed summary in `rolloverSummaries`.
 The old notebook remains intact. Memory is verified separately. A missing

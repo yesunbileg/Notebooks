@@ -74,6 +74,10 @@ export async function saveDoc(state) {
     ? state.plan
     : host("google-plan");
   let m = await model();
+  if (plan.verified) {
+    if (m.content !== plan.text) throw Error("Verified Google Doc changed");
+    return { verified: true, revision: m.revision, utf16: m.content.length, alreadyVerified: true };
+  }
   if (m.content !== plan.text) {
     if (m.content !== "") throw Error("Destination not empty or identical");
     const text = plan.text;

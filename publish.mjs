@@ -7,7 +7,7 @@ export async function publish(state) {
   //   3. Saves pack via private Docs /save + exact read-back receipt (docs.mjs)
   //   4. Reconciles compacted NB Consolidated sources on crash recovery
   //   5. Runs strict-ownership compaction automatically if usableSlots === 0
-  //   6. Reports needsRollover (or runs summ-rollover if state.allowRollover === true) without deleting user sources
+  //   6. Reports needsRollover (or runs summ-rollover unless disabled) without deleting user sources
   //   7. Attaches verified Doc to NotebookLM + FULL hizoJc read-back verify + persists source receipt
   //   8. Syncs NB Memory separately into the active NotebookLM notebook
   // Never prints/stores cookies or tokens. Never deletes Google Drive Docs or user sources.
@@ -87,7 +87,7 @@ export async function publish(state) {
   // Follow prior verified rollover chain automatically if requested (with cycle guard).
   const coveredInPriorRollover = new Set();
   const visitedRollovers = new Set([notebookId]);
-  if (state.followRollover === true) {
+  if (state.followRollover !== false) {
     while (receipts.rollovers?.[notebookId]?.verified) {
       const prevNb = notebookId;
       const nextNb = receipts.rollovers[prevNb].new_notebook_id;
@@ -137,13 +137,15 @@ export async function publish(state) {
       throw Error("Archive not ready or google-plan rejected for " + sha + " (docId=" + docId + ")");
     }
 
-    if (!plan.verified) {
+    if (!coveredInPriorRollover.has(sha) || !plan.verified) {
       await saveDoc({
         ...baseScriptState,
         documentId: docId,
         packHash: sha,
         plan,
       });
+    }
+    if (!plan.verified) {
       summary.uploaded.push({ sha, docId });
     } else {
       summary.skippedDocs.push({ sha, docId });
@@ -156,6 +158,16 @@ export async function publish(state) {
     const srcReceiptKey = notebookId + ":" + sha;
     let srcReceipt = receipts.sources?.[srcReceiptKey] || null;
     if (srcReceipt?.verified && allSourceIds.has(srcReceipt.source_id)) {
+      const source = nb.sources.find((s) => s.id === srcReceipt.source_id);
+      const merged = !source.docId && /^NB Consolidated /u.test(source.title);
+      if (!merged && source.docId !== docId) throw Error("Notebook source binding changed");
+      const check = await runNblm({
+        nblmOp: merged ? "contains-pack" : "verify-source",
+        notebookId,
+        sourceId: source.id,
+        text: packText,
+      });
+      if ((merged ? check?.found : check?.ok) !== true) throw Error("Verified NotebookLM source changed");
       summary.skippedSources.push({ sha, docId, sourceId: srcReceipt.source_id });
       continue;
     }
@@ -218,6 +230,7 @@ export async function publish(state) {
         summary.skippedSources.push({ sha, docId, sourceId: existingSrc.id });
         continue;
       }
+      throw Error("Existing NotebookLM document source failed verification");
     }
     if ((nb?.usableSlots ?? 0) <= 0) {
       if ((nb?.sourceCount ?? 0) < 50) {
@@ -251,7 +264,7 @@ export async function publish(state) {
         nb = await runNblm({ nblmOp: "get", notebookId });
       }
       if ((nb?.usableSlots ?? 0) <= 0) {
-        if (state.allowRollover === true) {
+        if (state.allowRollover === true || (state.allowRollover !== false && nb.sourceCount === 50)) {
           const ro = await runNblm({
             nblmOp: "summ-rollover",
             rolloverSummaries: state.rolloverSummaries,

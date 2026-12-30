@@ -386,6 +386,7 @@ test("direct private HTTP publishes 24 packs with exact readback and zero duplic
     setupArchiveWithPacks(root, texts);
     const docs = new Map(), sources = [];
     let writes = 0;
+    let directSourceChanged = false;
     const direct = directSession({
       account: acct,
       notebook: async () => ({ S06Grb: acct, SNlM0e: "test", cfb2h: "a", FdrFJe: "b" }),
@@ -428,7 +429,7 @@ test("direct private HTTP publishes 24 packs with exact readback and zero duplic
           data = [[[[sid]]]];
         } else if (method === "hizoJc") {
           const source = sources.find((s) => s[0][0] === args[0][0]);
-          data = [null, null, null, [docs.get(source[2][0][0])]];
+          data = [null, null, null, [directSourceChanged ? "edited" : docs.get(source[2][0][0])]];
         } else throw Error("unknown RPC");
         return Response.json([["wrb.fr", method, JSON.stringify(data)]]);
       },
@@ -449,6 +450,12 @@ test("direct private HTTP publishes 24 packs with exact readback and zero duplic
     assert.equal(writes, 72);
     const again = await publish(opts);
     assert.equal(again.skippedSources.length, 24);
+    const firstId = sources[0][2][0][0];
+    docs.set(firstId, "");
+    await assert.rejects(publish(opts), /Verified Google Doc changed/);
+    docs.set(firstId, texts[0]);
+    directSourceChanged = true;
+    await assert.rejects(publish(opts), /Verified NotebookLM source changed/);
     assert.equal(writes, 72);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -486,6 +493,7 @@ test("rollover reads 49 sources, automatically summarizes each, carries memory a
           const [title, text] = args[0][0][1], sid = "new-" + fresh.length;
           fresh.push([[sid], title]);
           saved.set(sid, text);
+          if (sid === "new-0") throw Error("lost response");
           data = [[[[sid]]]];
         } else if (method === "hizoJc") {
           const id = args[0][0];
@@ -494,19 +502,29 @@ test("rollover reads 49 sources, automatically summarizes each, carries memory a
         return Response.json([["wrb.fr", method, JSON.stringify(data)]]);
       },
     };
-    const out = await notebook({
+    const options = {
       direct,
       repoDir: process.cwd(),
       archiveRoot: root,
       googleAccount: acct,
       notebookId: "old",
       nblmOp: "summ-rollover",
-    });
+    };
+    await assert.rejects(notebook(options), /lost response/);
+    assert.equal(fresh.length, 1);
+    const out = await notebook(options);
+    assert.deepEqual((await notebook(options)).parts, out.parts);
+    assert.equal(saved.get("new-0").split("Automatic excerpts:").length, 50);
+    saved.set("new-0", "modified");
+    await assert.rejects(notebook(options), /part content mismatch/);
+    const original = old[0][1];
+    old[0][1] = "altered title";
+    await assert.rejects(notebook(options), /checkpoint conflict/);
+    old[0][1] = original;
     assert.equal(out.coverageComplete, true);
     assert.equal(out.sourceCount, 49);
     assert.equal(creates, 1);
     assert.deepEqual(fresh.map((s) => s[1]), ["Summ of Old", "NB Memory"]);
-    assert.equal(saved.get("new-0").split("Automatic excerpts:").length, 50);
     assert.ok(saved.get("new-1").includes(mem));
   } finally {
     rmSync(root, { recursive: true, force: true });
