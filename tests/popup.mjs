@@ -87,6 +87,12 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
     const account = "account-" + (i % 4);
     return { key: service + ":" + account, service, account, tabCount: 1, icon: service + ".png" };
   });
+  accounts.push(
+    {service:"ai_studio", key:"ai_studio:account-2", account:"account-2"},
+    {service:"claude_duet", key:"claude_duet:account-3", account:"account-3"},
+    {service:"chatgpt", key:"chatgpt:workspace", account:"workspace"},
+    {service:"chatgpt_codex", key:"chatgpt_codex:user/workspace", account:"user/workspace"},
+  );
   const sent = [];
   let update;
   const runtime = {
@@ -104,35 +110,49 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
     Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
   });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(els.accounts.children.length, 9);
-  assert.equal(els.action.textContent, "Sync all accounts");
+  assert.equal(els.google.children.length, 6);
+  assert.equal(els.anthropic.children.length, 6);
+  assert.equal(els.openai.children.length, 2);
+  assert.equal(els.action.textContent, "Sync 9 accounts");
   assert.equal(els.session.disabled, true);
+  els.toggle.onclick();
+  assert.equal(els.sync.disabled, true);
+  assert.equal(els.toggle.textContent, "Select all");
   accounts[0].capabilities = { memory: false };
-  els.accounts.value = accounts[0].key;
-  els.accounts.onchange();
+  els.anthropic.value = "anthropic:account-0";
+  els.anthropic.onchange();
   assert.equal(els.memory.disabled, true);
   assert.match(els.hint.textContent, /Memory unavailable/);
   assert.match(els.nblm.textContent, /19\/50.*cached/);
-  els.accounts.value = accounts[6].key;
-  els.accounts.onchange();
-  assert.equal(els["provider-icon"].src, "gemini.png");
-  assert.equal(els.action.textContent, "Sync account");
+  els.google.value = "google:account-2";
+  els.google.onchange();
+  assert.equal(els.action.textContent, "Sync 2 accounts");
   assert.equal(els.memory.disabled, false);
   await els.refresh.onclick();
-  assert.equal(els.accounts.value, accounts[6].key);
+  assert.equal(els.google.value, "google:account-2");
+  assert.equal(els.anthropic.value, "anthropic:account-0");
+  assert.equal(els.openai.value, "skip");
   for (const name of ["sync", "resume", "memory"]) {
     await els[name].onclick();
-    assert.equal(els.accounts.disabled, true);
+    assert.ok([els.google, els.openai, els.anthropic].every(e => e.disabled));
     assert.equal(els.actions.hidden, true);
     assert.equal(els["background-note"].hidden, false);
-    assert.equal(sent.at(-1).selected, accounts[6].key);
+    assert.deepEqual([...sent.at(-1).selectedKeys], [accounts[0].key, accounts[6].key, accounts[8].key]);
     assert.match(els.report.textContent, /metadata only 3/);
     update({ type: "nb-state", state: { running: false, message: "Finished" } });
-    assert.equal(els.accounts.disabled, false);
+    assert.equal(els.google.disabled, false);
   }
   assert.deepEqual(sent.map(s => s.type), ["start", "resume", "memory"]);
   assert.equal(els.report.textContent, "Finished");
   assert.equal(els.actions.hidden, false);
+  accounts.splice(8, 1);
+  accounts.splice(6, 1);
+  await els.refresh.onclick();
+  assert.equal(els.google.value, "skip");
+  assert.equal(els.action.textContent, "Sync 1 account");
+  els.toggle.onclick();
+  els.toggle.onclick();
+  assert.equal(els.action.textContent, "Sync 8 accounts");
   accounts.length = 0;
   await els.refresh.onclick();
   assert.equal(els.sync.disabled, true);

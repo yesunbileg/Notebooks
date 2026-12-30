@@ -26,12 +26,24 @@
       <progress id="bar" aria-label="Accounts processed" value="0" max="1" hidden></progress>
     </section>
     <div id="list" aria-label="Account activity"></div>
-    <label for="accounts">Sync from</label>
-    <div class="picker">
-      <img id="provider-icon" width="18" height="18" alt="" hidden>
-      <select id="accounts" disabled><option>Looking for accounts…</option></select>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-    </div>
+    <section id="pickers" aria-label="Sync from">
+      <div class="selection">Sync from <button id="toggle" disabled>Clear</button></div>
+      <label class="picker">
+        <span class="mark google" aria-hidden="true">G</span>Google
+        <select id="google" disabled><option value="">Checking…</option></select>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </label>
+      <label class="picker">
+        <span class="mark openai" aria-hidden="true">O</span>OpenAI
+        <select id="openai" disabled><option value="">Checking…</option></select>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </label>
+      <label class="picker">
+        <span class="mark anthropic" aria-hidden="true">A</span>Anthropic
+        <select id="anthropic" disabled><option value="">Checking…</option></select>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </label>
+    </section>
     <p id="hint"></p>
     <p id="background-note" hidden>Sync continues when you close this popup.</p>
     <div id="actions" class="actions">
@@ -57,7 +69,7 @@
       <label for="concurrency">Parallel accounts (1–16)
         <input id="concurrency" type="number" min="1" max="16" value="4">
       </label>
-      <p id="session-note">Select a Gemini or AI Studio account to save its Google session in your OS keyring for browser-free publishing.</p>
+      <p id="session-note">Select one Google account to save its Google session in your OS keyring for browser-free publishing.</p>
       <button id="session" disabled aria-describedby="session-note">Save Google session to keyring</button>
     </details>
   </footer>

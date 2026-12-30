@@ -383,7 +383,9 @@ test("background worker continues sync when popup closes and restores state on r
   };
   runInNewContext(src("background.js"), ctx);
   const ask = msg => new Promise(resolve => listener(msg, {}, resolve));
-  const started = await ask({ type: "start", selected: "", concurrency: 4 });
+  assert.equal((await ask({type:"start", selectedKeys:[]})).ok, false);
+  assert.equal((await ask({type:"start", selectedKeys:["claude:missing"]})).ok, false);
+  const started = await ask({ type: "start", selectedKeys: ["claude:acc-live"], concurrency: 4 });
   assert.equal(started.ok, true);
   assert.equal(started.state.running, true);
   // Simulate popup closed while worker runs, then reopened.

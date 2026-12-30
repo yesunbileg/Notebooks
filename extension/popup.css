@@ -75,12 +75,16 @@ progress::-webkit-progress-value { background: #5546d8; border-radius: 8px; }
 .error .st, .err, .cancelled .st { color: var(--danger); }
 .running .st { color: var(--accent); }
 label, summary { font-weight: 600; }
-main label { display: block; margin: 16px 0 7px; }
-.picker { position: relative; }
-.picker svg, #provider-icon { position: absolute; top: 13px; right: 12px; pointer-events: none; }
-#provider-icon { left: 12px; }
-select { appearance: none; width: 100%; height: 43px; padding: 0 38px 0 12px; text-overflow: ellipsis; }
-img:not([hidden]) + select { padding-left: 38px; }
+.selection { display: flex; align-items: center; justify-content: space-between; margin-top: 9px; font-weight: 600; }
+#toggle { border: none; padding: 0 4px; min-height: 30px; font-size: 12px; color: var(--accent); }
+.picker { display: flex; position: relative; gap: 8px; align-items: center; margin-top: 6px; }
+.mark { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; font-weight: 750; }
+.google { background: #e6eeff; color: #245bc2; }
+.openai { background: #d4f7ee; color: #10624f; }
+.anthropic { background: #ffe8db; color: #9f431d; }
+.picker svg { position: absolute; right: 10px; pointer-events: none; }
+select { appearance: none; margin-left: auto; width: 248px; height: 38px; padding: 0 32px 0 11px; text-overflow: ellipsis; font-weight: 450; }
+select:disabled { opacity: 1; }
 #hint, #session-note { color: var(--secondary); font-size: 12px; margin: 7px 0; }
 #hint:empty { display: none; }
 #background-note { margin-top: 10px; font-size: 12px; color: var(--secondary); }

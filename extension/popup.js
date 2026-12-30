@@ -2,38 +2,83 @@ if (typeof chrome !== "undefined" && chrome.runtime?.getManifest && document.get
   document.getElementById("version").textContent = "v" + chrome.runtime.getManifest().version;
 }
 const el = id => document.getElementById(id);
-let discovered = [],
-  unavailable = 0;
-const selectedAccount = () => discovered.find(a => a.key === el("accounts").value);
+const companies = {
+  google: ["gemini", "ai_studio"],
+  openai: ["chatgpt", "chatgpt_codex", "chatgpt_dots"],
+  anthropic: ["claude", "claude_duet"],
+};
+const pickers = Object.keys(companies);
+let discovered = [], unavailable = 0;
+let groups = [];
+function groupAccounts(entries) {
+  const byId = new Map();
+  for (const entry of entries) {
+    const company = pickers.find(id => companies[id].includes(entry.service));
+    if (!company) continue;
+    // ChatGPT uses the workspace ID. Its task adapter prefixes it with the user ID.
+    const id = company === "openai" ? entry.account.split("/").at(-1) : entry.account;
+    const key = company + ":" + id;
+    if (!byId.has(key)) byId.set(key, { company, key, id, entries: [] });
+    byId.get(key).entries.push(entry);
+  }
+  return [...byId.values()];
+}
+function selection() {
+  return groups.filter(g => ["all", g.key].includes(el(g.company).value));
+}
+function googleSelection() {
+  return groups.find(g => g.company === "google" && g.key === el("google").value)?.entries[0];
+}
 function busy(locked) {
-  const entry = selectedAccount();
-  const disabled = locked || !discovered.length;
-  for (const id of ["sync", "resume", "accounts", "concurrency"]) el(id).disabled = disabled;
+  const sources = selection().flatMap(g => g.entries);
+  for (const id of pickers) el(id).disabled = locked || !groups.some(g => g.company === id);
+  for (const id of ["sync", "resume"]) el(id).disabled = locked || !sources.length;
+  el("concurrency").disabled = el("toggle").disabled = locked || !groups.length;
   el("refresh").disabled = locked;
-  el("memory").disabled = disabled || (entry ? entry.capabilities?.memory === false
-    : discovered.every(a => a.capabilities?.memory === false));
-  el("session").disabled = disabled || !["gemini", "ai_studio"].includes(entry?.service);
+  el("memory").disabled = locked || !sources.some(a => a.capabilities?.memory !== false);
+  el("session").disabled = locked || !googleSelection();
 }
 function updateSelection() {
-  const entry = selectedAccount();
-  showIcon();
-  el("action").textContent = entry ? "Sync account" : "Sync all accounts";
+  const selected = selection();
+  const sources = selected.flatMap(g => g.entries);
+  el("toggle").textContent = selected.length ? "Clear" : "Select all";
+  el("action").textContent = selected.length
+    ? "Sync " + selected.length + (selected.length === 1 ? " account" : " accounts")
+    : "Select accounts to sync";
   const hints = [];
-  if (entry?.capabilities?.memory === false) hints.push("Memory unavailable");
-  if (entry?.capabilities?.fileBytes === false) hints.push("Text and file details only");
+  if (sources.length && sources.every(a => a.capabilities?.memory === false)) hints.push("Memory unavailable");
+  if (sources.length && sources.every(a => a.capabilities?.fileBytes === false)) hints.push("Text and file details only");
   if (unavailable) hints.push(unavailable + (unavailable === 1 ? " tab unavailable" : " tabs unavailable"));
   el("hint").textContent = hints.join(" · ");
 }
-const description = e =>
-  (e.providerName || e.service) + " · " + (e.label || e.account) +
-  (e.label ? " (" + e.account.slice(-6) + ")" : "") +
-  " · " + e.tabCount + (e.tabCount === 1 ? " tab" : " tabs");
-function showIcon() {
-  const img = el("provider-icon"),
-    icon = discovered.find(a => a.key === el("accounts").value)?.icon || "";
-  img.hidden = !icon;
-  if (icon) img.src = icon;
-  else img.removeAttribute("src");
+function allValue(id) {
+  const entries = groups.filter(g => g.company === id);
+  return entries.length === 1 ? entries[0].key : "all";
+}
+function populatePickers() {
+  for (const id of pickers) {
+    const picker = el(id);
+    const previous = picker.value;
+    const entries = groups.filter(g => g.company === id);
+    if (!entries.length) {
+      picker.replaceChildren(new Option("No accounts", ""));
+      picker.value = "";
+      continue;
+    }
+    picker.replaceChildren();
+    if (entries.length > 1) picker.add(new Option("All accounts (" + entries.length + ")", "all"));
+    picker.add(new Option("Skip", "skip"));
+    const names = entries.map(g => g.entries.find(e => e.label)?.label || g.id);
+    entries.forEach((g, i) => {
+      const label = names[i];
+      const duplicate = names.indexOf(label) !== names.lastIndexOf(label);
+      const opt = new Option(duplicate ? label + " · " + g.id.slice(-6) : label, g.key);
+      opt.title = label + " · " + g.id;
+      picker.add(opt);
+    });
+    picker.value = !previous || previous === "all" ? allValue(id) :
+      entries.some(g => g.key === previous) ? previous : "skip";
+  }
 }
 function renderState(state) {
   if (!state) return;
@@ -43,7 +88,7 @@ function renderState(state) {
     finishedAcc = (state.doneAccounts || 0) + (state.failedAccounts || 0) + (state.skippedAccounts || 0);
   el("bar").max = totalAcc || 1;
   el("bar").value = finishedAcc;
-  el("actions").hidden = !!state.running;
+  el("pickers").hidden = el("actions").hidden = !!state.running;
   el("background-note").hidden = !state.running;
   el("bar").hidden = !state.running || !totalAcc;
   const t = state.totals || {};
@@ -51,7 +96,7 @@ function renderState(state) {
     el("status").textContent = state.mode === "memory" ? "Syncing memory" :
       state.mode === "resume" ? "Resuming sync" : "Syncing chats";
     el("report").textContent = totalAcc
-      ? finishedAcc + " of " + totalAcc + (totalAcc === 1 ? " account processed" : " accounts processed") +
+      ? finishedAcc + " of " + totalAcc + (totalAcc === 1 ? " source processed" : " sources processed") +
         (state.mode !== "memory" ? "\n" + (t.new || 0) + " new · " + (t.changed || 0) + " updated" : "") +
         (t.filesPending ? " · metadata only " + t.filesPending : "")
       : "Preparing accounts…";
@@ -59,7 +104,7 @@ function renderState(state) {
     const failed = state.failedAccounts || state.message.startsWith("Stopped");
     el("status").textContent = failed ? "Needs attention" : "Sync complete";
     el("report").textContent = state.failedAccounts ? state.failedAccounts +
-      (state.failedAccounts === 1 ? " account needs a retry." : " accounts need a retry.") +
+      (state.failedAccounts === 1 ? " source needs a retry." : " sources need a retry.") +
       "\nCheck the errors below." :
       failed || !totalAcc || state.mode === "memory" ? state.message :
       (t.new || 0) + " new · " + (t.changed || 0) + " updated\n" +
@@ -72,7 +117,8 @@ function renderState(state) {
     row.className = "acc " + (a.status || "queued");
     const left = document.createElement("div");
     left.className = "name";
-    const name = discovered.find(d => d.service === a.service)?.providerName || a.service;
+    const name = { chatgpt_codex: "OpenAI tasks", claude_duet: "Claude Duet" }[a.service]
+      || discovered.find(d => d.service === a.service)?.providerName || a.service;
     left.textContent = name + " · " + (a.label || a.account);
     if (a.error) {
       const err = document.createElement("div");
@@ -94,50 +140,50 @@ function renderState(state) {
   busy(!!state.running);
 }
 async function refresh() {
-  const selected = el("accounts").value;
   const resp = await chrome.runtime.sendMessage({ type: "refresh" });
   if (!resp?.ok) throw Error(resp?.error || "Account discovery failed");
   discovered = resp.accounts || [];
   unavailable = resp.unavailable || 0;
-  el("accounts").replaceChildren(new Option(discovered.length ? "All accounts (" + discovered.length + ")" : "No accounts found", ""));
-  for (const entry of discovered) {
-    const opt = new Option(description(entry), entry.key);
-    opt.title = entry.account;
-    el("accounts").add(opt);
-  }
-  if (discovered.some(a => a.key === selected)) el("accounts").value = selected;
+  groups = groupAccounts(discovered);
+  populatePickers();
   if (Number.isInteger(resp.concurrency)) el("concurrency").value = String(resp.concurrency);
   updateSelection();
   if (resp.state && (resp.state.running || Object.keys(resp.state.accounts || {}).length)) renderState(resp.state);
   else {
     el("list").replaceChildren();
     el("bar").hidden = true;
-    el("actions").hidden = false;
+    el("pickers").hidden = el("actions").hidden = false;
     el("background-note").hidden = true;
-    el("status").textContent = discovered.length ? "Ready to sync" : "No accounts yet";
-    el("report").textContent = discovered.length
-      ? discovered.length + (discovered.length === 1 ? " account connected" : " accounts connected")
+    el("status").textContent = groups.length ? "Ready to sync" : "No accounts yet";
+    el("report").textContent = groups.length
+      ? groups.length + (groups.length === 1 ? " account connected" : " accounts connected")
       : "Open a signed-in AI tab, then refresh accounts.";
     busy(false);
   }
 }
 async function startJob(type) {
   busy(true);
-  const selected = el("accounts").value;
+  const selectedKeys = selection().flatMap(g => g.entries.map(a => a.key));
   const concurrency = Math.max(1, Math.min(16, Math.floor(Number(el("concurrency").value) || 4)));
   el("concurrency").value = String(concurrency);
   try {
-    const resp = await chrome.runtime.sendMessage({ type, selected, concurrency });
+    const resp = await chrome.runtime.sendMessage({ type, selectedKeys, concurrency });
     if (!resp?.ok) throw Error(resp?.error || "Could not start sync");
     if (!resp.state) throw Error("Missing sync status");
     renderState(resp.state);
   } catch (err) {
     el("status").textContent = "Sync stopped";
     el("report").textContent = "Stopped · " + (err?.message || "account unavailable or unknown response.");
-    busy(!discovered.length);
+    busy(!groups.length);
   }
 }
-el("accounts").onchange = () => {
+el("toggle").onclick = () => {
+  const clear = selection().length > 0;
+  for (const id of pickers) if (!el(id).disabled) el(id).value = clear ? "skip" : allValue(id);
+  updateSelection();
+  busy(false);
+};
+for (const id of pickers) el(id).onchange = () => {
   updateSelection();
   busy(false);
 };
@@ -150,11 +196,13 @@ el("sync").onclick = () => startJob("start");
 el("resume").onclick = () => startJob("resume");
 el("memory").onclick = () => startJob("memory");
 el("session").onclick = async () => {
+  const google = googleSelection();
+  if (!google) return;
   busy(true);
   el("status").textContent = "Google session";
   el("report").textContent = "Capturing Google session…";
   try {
-    const resp = await chrome.runtime.sendMessage({ type: "capture-session", selected: el("accounts").value });
+    const resp = await chrome.runtime.sendMessage({ type: "capture-session", selected: google.key });
     if (!resp?.ok) throw Error(resp?.error || "Session capture failed");
     el("report").textContent = "Session saved · " + resp.account.slice(0, 8) + "… (" + resp.cookieCount + " cookies → keyring)";
   } catch (err) {

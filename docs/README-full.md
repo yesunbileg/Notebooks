@@ -50,6 +50,12 @@ unpacked. Register org.yesko.notebooks.json in
 org.yesko.notebooks, type stdio, absolute release executable path, and allowed
 origin chrome-extension://oejidfnaopibkcalmohifcjeidgfangk/. Keep the manifest
 key stable. The real popup still needs live UI qualification.
+Choose accounts independently from Google, OpenAI and Anthropic. Select
+Skip to exclude a company, or Clear to start with nothing selected. A
+single account can supply several sources. Sync, Resume and Memory only
+use the sources selected when you start. If a selected source is no longer
+available, refresh before trying again.
+
 Default discovery includes Claude, ChatGPT, Gemini and AI Studio.
 Claude Duet appears only when an active or archived conversation explicitly
 identifies its platform as DUET or CLAUDE_DUET. Codex Web requires a listed

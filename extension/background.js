@@ -264,11 +264,19 @@ function recomputeCounts() {
   currentState.skippedAccounts = vals.filter(a => a.status === "unsupported").length;
   currentState.failedAccounts = vals.filter(a => a.status === "error" || a.status === "cancelled").length;
 }
-async function runBackgroundJob({ mode, selected = "", concurrency, includeExperimental = false }) {
+async function runBackgroundJob({ mode, selected = "", selectedKeys, concurrency, includeExperimental = false }) {
   if (runningPromise) throw Error("Sync already running");
   const effectiveConcurrency = clampConcurrency(concurrency ?? (await getSavedConcurrency()));
   await chrome.storage.local.set({ [CONCURRENCY_KEY]: effectiveConcurrency });
   const { accounts, unavailable } = await refreshDiscovery(includeExperimental);
+  // Only process the exact sources shown when the user clicked Sync.
+  if (selectedKeys !== undefined) {
+    if (!Array.isArray(selectedKeys) || !selectedKeys.length || selected)
+      throw Error("Invalid account selection");
+    const requested = new Set(selectedKeys);
+    if (selectedKeys.some(key => !accounts.has(key))) throw Error("Selected account unavailable. Refresh and retry.");
+    for (const key of accounts.keys()) if (!requested.has(key)) accounts.delete(key);
+  }
   if (selected && !accounts.has(selected)) throw Error("Selected account unavailable");
   if (!accounts.size) throw Error("No accounts available");
   const targetCount = selected ? 1 : accounts.size;
@@ -465,6 +473,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse(
         await runBackgroundJob({
           mode,
+          selectedKeys: msg.selectedKeys,
           selected: typeof msg.selected === "string" ? msg.selected : "",
           concurrency: msg.concurrency,
           includeExperimental: msg.includeExperimental === true,
