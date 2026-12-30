@@ -463,7 +463,7 @@ test("cross-service interleaving starts Claude, Gemini, and ChatGPT concurrently
   assert.equal(new Set(startedOrder.slice(0, 3)).size, 3);
 });
 
-test("background worker hydrates persisted state on refresh after restart and reads live NotebookLM capacity", async () => {
+test("background worker hydrates persisted state on refresh after restart and uses only cached NotebookLM capacity", async () => {
   let listener = null;
   const storage = new Map([
     [
@@ -484,34 +484,17 @@ test("background worker hydrates persisted state on refresh after restart and re
       },
     ],
   ]);
+  storage.set("nblmSourceCount", 12);
+  storage.set("nblmTitle", "Main NB");
+  let googleAccess = false;
   const chrome = {
     tabs: {
       query: async ({ url }) => {
-        if (Array.isArray(url) && url.some(u => u.includes("notebook.google.com")))
-          return [{ id: 99, url: "https://notebook.google.com/notebook/12345678-1234-1234-1234-1234567890ab" }];
+        if (JSON.stringify(url)?.includes("notebook.google.com")) googleAccess = true;
         return [];
       },
     },
-    scripting: {
-      executeScript: async ({ func, args }) => {
-        assert.equal(typeof func, "function");
-        assert.deepEqual([...args], [50, 2]);
-        return [
-          {
-            result: {
-              ok: true,
-              notebookId: "12345678-1234-1234-1234-1234567890ab",
-              title: "Main NB",
-              sourceCount: 12,
-              maxSources: 50,
-              reservedSlots: 2,
-              freeSlots: 38,
-              usableSlots: 36,
-            },
-          },
-        ];
-      },
-    },
+    scripting: { executeScript: async () => { googleAccess = true; } },
     runtime: {
       sendNativeMessage: async () => ({ ok: true }),
       sendMessage: async () => {},
@@ -562,7 +545,8 @@ test("background worker hydrates persisted state on refresh after restart and re
   assert.equal(ref.state.accounts["claude:a"].status, "done");
   const nblm = await ask({ type: "nblm-status" });
   assert.equal(nblm.ok, true);
-  assert.equal(nblm.live, true);
+  assert.equal(nblm.live, false);
+  assert.equal(googleAccess, false);
   assert.equal(nblm.sourceCount, 12);
   assert.equal(nblm.freeSlots, 38);
   assert.equal(nblm.usableSlots, 36);
@@ -659,13 +643,13 @@ test("multi-adapter-per-host discovery isolates claude_duet, chatgpt_codex, and 
 
 test("manifest host permissions and background registry include all 7 services with fail-closed AI Studio capabilities", async () => {
   const manifest = JSON.parse(src("manifest.json"));
+  assert.ok(!manifest.host_permissions.includes("https://notebook.google.com/*"));
   for (const host of [
     "https://claude.ai/*",
     "https://gemini.google.com/*",
     "https://aistudio.google.com/*",
     "https://alkalimakersuite-pa.clients6.google.com/*",
     "https://chatgpt.com/*",
-    "https://notebook.google.com/*",
   ]) {
     assert.ok(manifest.host_permissions.includes(host), "missing host permission " + host);
   }
@@ -841,4 +825,31 @@ test("capability gating fails closed for unverified memory and file bytes withou
   assert.equal(clRes.ok, true);
   assert.ok(!memCalls.some(([svc]) => svc === "ai_studio"));
   assert.ok(stateUpdates.some(([k, st]) => k === "ai_studio:123" && st === "unsupported"));
+});
+
+test("metadata-only attachments are counted separately and malformed data is never acknowledged", async () => {
+  const sync = loadSync();
+  for (const [service, status] of [["gemini", "blocked_cors_reencoded"], ["ai_studio", "blocked_drive_auth"]]) {
+    const seen = [];
+    const fileMeta = [{ status }, { status }];
+    const args = {
+      service, account: "a",
+      invoke: async () => ({
+        service, account: "a", id: "c", files: 0, sourceCount: 1,
+        messages: [{ hasFile: true, fileMeta }],
+      }),
+      send: async ({ op }) => {
+        seen.push(op);
+        return { ok: true, total: 1, done: 0, run: 1, pending: ["c"], new: 1, changed: 0, skipped: 0 };
+      },
+    };
+    const result = await sync(args);
+    assert.equal(result.filesVerified, 0);
+    assert.equal(result.filesPending, 2);
+    assert.ok(seen.includes("sync-ack"));
+    seen.length = 0;
+    fileMeta[0].status = "unknown";
+    await assert.rejects(sync(args), /Unknown attachment metadata/);
+    assert.deepEqual(seen, ["sync-state"]);
+  }
 });

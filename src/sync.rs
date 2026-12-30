@@ -220,7 +220,13 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     let lost: HashSet<&String> = missing
         .iter()
         .copied()
-        .filter(|id| !found.contains_key(*id))
+        .filter(|id| {
+            !found.get(*id).is_some_and(|c| {
+                c.messages
+                    .iter()
+                    .any(|m| matches!(m.role, crate::model::Role::User | crate::model::Role::Ai))
+            })
+        })
         .collect();
     let recovered = codex::prompts(&home, &lost)?;
     let empty = lost.len() - recovered.len();
@@ -252,7 +258,12 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
             true
         });
         if !c.messages.is_empty() {
-            found.insert(c.id.clone(), c);
+            if let Some(existing) = found.get_mut(&c.id) {
+                existing.messages.extend(c.messages);
+                existing.title = c.title;
+            } else {
+                found.insert(c.id.clone(), c);
+            }
         }
     }
     if empty > 0 {

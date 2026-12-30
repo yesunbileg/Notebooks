@@ -67,7 +67,7 @@ let currentState = {
   skippedAccounts: 0,
   unavailableTabs: 0,
   accounts: {},
-  totals: { new: 0, changed: 0, skipped: 0, filesVerified: 0 },
+  totals: { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 },
   message: "",
   updatedAt: 0,
 };
@@ -227,119 +227,8 @@ async function hydrateState() {
   currentState.concurrency = await getSavedConcurrency();
   return currentState;
 }
-async function readNotebookLmCapacity(maxSources, reservedSlots, preferredNotebookId = null) {
-  const d = window.WIZ_global_data;
-  if (!d || !d.S06Grb || !d.SNlM0e) return { ok: false, error: "Not signed in to NotebookLM" };
-  const acctPrefix = location.pathname.match(/^\/u\/\d+\//)?.[0] || "/";
-  const m = location.pathname.match(/^\/(?:u\/\d+\/)?notebook\/([0-9a-f-]{12,})/i);
-  const method = m ? "rLM1Ne" : "wXbhsf";
-  const sourcePath = m ? "/notebook/" + m[1] : "/";
-  const args = m ? [m[1], null, [2], null, 0] : [null, 1, null, [2]];
-  const url = new URL(acctPrefix + "_/LabsTailwindUi/data/batchexecute", location.origin);
-  url.search = new URLSearchParams({
-    rpcids: method,
-    "source-path": sourcePath,
-    rt: "c",
-    _reqid: String(Math.floor(100000 + Math.random() * 900000)),
-    bl: d.cfb2h,
-    "f.sid": d.FdrFJe,
-  });
-  const r = await fetch(url, {
-    method: "POST",
-    redirect: "error",
-    headers: { "X-Same-Domain": "1" },
-    body: new URLSearchParams({
-      at: d.SNlM0e,
-      "f.req": JSON.stringify([[[method, JSON.stringify(args), null, "generic"]]]),
-    }),
-  });
-  if (!r.ok) return { ok: false, error: "NotebookLM HTTP " + r.status };
-  const txt = await r.text();
-  let payload = null;
-  for (const l of txt.split("\n")) {
-    if (!l.startsWith("[[")) continue;
-    const entry = JSON.parse(l).find(x => x[0] === "wrb.fr" && x[1] === method);
-    if (entry && typeof entry[2] === "string") {
-      payload = JSON.parse(entry[2]);
-      break;
-    }
-  }
-  if (!payload) return { ok: false, error: "Missing NotebookLM payload" };
-  if (m) {
-    const nb = payload?.[0];
-    const sources = Array.isArray(nb?.[1]) ? nb[1] : [];
-    return {
-      ok: true,
-      notebookId: m[1],
-      title: typeof nb?.[0] === "string" ? nb[0] : "",
-      sourceCount: sources.length,
-      maxSources,
-      reservedSlots,
-      freeSlots: Math.max(0, maxSources - sources.length),
-      usableSlots: Math.max(0, maxSources - reservedSlots - sources.length),
-    };
-  }
-  const items = Array.isArray(payload?.[0]) ? payload[0] : [];
-  if (!items.length) {
-    return {
-      ok: true,
-      notebookId: null,
-      title: "",
-      sourceCount: 0,
-      maxSources,
-      reservedSlots,
-      freeSlots: maxSources,
-      usableSlots: Math.max(0, maxSources - reservedSlots),
-      notebookCount: 0,
-    };
-  }
-  const chosen =
-    (preferredNotebookId && items.find(n => n?.[2] === preferredNotebookId)) || items[0];
-  const sources = Array.isArray(chosen?.[1]) ? chosen[1] : [];
-  return {
-    ok: true,
-    notebookId: typeof chosen?.[2] === "string" ? chosen[2] : null,
-    title: typeof chosen?.[0] === "string" ? chosen[0] : "",
-    sourceCount: sources.length,
-    maxSources,
-    reservedSlots,
-    freeSlots: Math.max(0, maxSources - sources.length),
-    usableSlots: Math.max(0, maxSources - reservedSlots - sources.length),
-    notebookCount: items.length,
-  };
-}
+// Capacity is informational only. Never query a Google tab for publication state.
 async function fetchNotebookLmStatus() {
-  const saved = await chrome.storage.local.get(["nblmNotebookId"]);
-  const preferredNotebookId = typeof saved.nblmNotebookId === "string" ? saved.nblmNotebookId : null;
-  try {
-    const tabs = await chrome.tabs.query({ url: ["https://notebook.google.com/*"] });
-    for (const t of tabs) {
-      if (!Number.isInteger(t.id)) continue;
-      try {
-        const [res] = await chrome.scripting.executeScript({
-          target: { tabId: t.id },
-          world: "MAIN",
-          func: readNotebookLmCapacity,
-          args: preferredNotebookId
-            ? [NBLM_MAX_SOURCES, NBLM_RESERVED_SLOTS, preferredNotebookId]
-            : [NBLM_MAX_SOURCES, NBLM_RESERVED_SLOTS],
-        });
-        if (res?.result?.ok === true) {
-          const info = { ...res.result, updatedAt: Date.now() };
-          await chrome.storage.local.set({
-            ...(info.notebookId ? { nblmNotebookId: info.notebookId } : {}),
-            nblmSourceCount: info.sourceCount,
-            nblmMaxSources: info.maxSources,
-            nblmReservedSlots: info.reservedSlots,
-            nblmUsableSlots: info.usableSlots,
-            nblmTitle: info.title,
-            nblmUpdatedAt: info.updatedAt,
-          });
-          return { ok: true, live: true, ...info };
-        }
-      } catch {}
-    }
-  } catch {}
   const s = await chrome.storage.local.get([
     "nblmSourceCount",
     "nblmMaxSources",
@@ -391,7 +280,7 @@ async function runBackgroundJob({ mode, selected = "", concurrency, includeExper
     skippedAccounts: 0,
     unavailableTabs: unavailable.length,
     accounts: {},
-    totals: { new: 0, changed: 0, skipped: 0, filesVerified: 0 },
+    totals: { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 },
     message:
       (mode === "memory" ? "Memory sync" : mode === "resume" ? "Resuming" : "Syncing") +
       " " +

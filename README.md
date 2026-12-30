@@ -7,7 +7,7 @@ Archive your AI conversations and memory locally, and prepare them for NotebookL
 - Archive supported AI memory and attachments with hash-checked file storage.
 - Resume interrupted imports with account-specific checkpoints.
 - Prepare local text packs for NotebookLM.
-- Experimentally publish through Google Docs and NotebookLM; full production publication remains unverified.
+- Prepare automatic rollover summaries. Browser-free Google publication needs a separate authenticated session provider.
 
 [Detailed documentation](docs/README-full.md)
 

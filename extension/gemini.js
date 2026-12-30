@@ -116,6 +116,7 @@ async function gemini(op, expected, id) {
       check(Array.isArray(page[0]));
       for (const row of page[0]) {
         check(Array.isArray(row) && typeof row[0] === "string" && row[0].length > 0 && typeof row[1] === "string");
+        check(!entries.has(row[0]) || entries.get(row[0]) === row[1]);
         entries.set(row[0], row[1]);
       }
       check(page[1] === null || page[1] === undefined || typeof page[1] === "string");

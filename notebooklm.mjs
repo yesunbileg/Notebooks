@@ -1,39 +1,47 @@
-// Private NotebookLM (notebook.google.com) client for Playwriter.
-// All RPCs verified live:
+// Private NotebookLM (notebook.google.com) HTTP client.
+// RPCs previously verified in the web client:
 //   wXbhsf (list), rLM1Ne (get), CCqFvf (create), izAoDd (add text/doc),
 //   hizoJc (full root[3] read/verify), tGMBJ (delete source), WWINqb (delete notebook).
 // Never prints/stores cookies, tokens, or SNlM0e. Never deletes Drive Docs or user sources.
-const fs = await import("node:fs");
-const path = await import("node:path");
-const os = await import("node:os");
-const crypto = await import("node:crypto");
+export async function notebook(state) {
+  const { spawnSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const os = await import("node:os");
+  const crypto = await import("node:crypto");
 
-const MAX_SOURCES = 50;
-const RESERVED_SLOTS = 2; // Keep room for NB Memory and compaction merge.
-const MAX_WORDS = 500_000;
-const COMPACT_TARGET_WORDS = 450_000;
-const SUMM_PART_TARGET_WORDS = 450_000;
+  const MAX_SOURCES = 50;
+  const RESERVED_SLOTS = 2; // Keep room for NB Memory and compaction merge.
+  const MAX_WORDS = 500_000;
+  const COMPACT_TARGET_WORDS = 450_000;
+  const SUMM_PART_TARGET_WORDS = 450_000;
 
-const mode = state.nblmOp || "list";
-const expected = state.googleAccount;
-if (!/^\d{21}$/.test(expected || "")) throw Error("Verified googleAccount (21 digits) required");
-const root = state.archiveRoot || process.env.NOTEBOOKS_HOME || path.join(os.homedir(), "Memory");
+  const mode = state.nblmOp || "list";
+  const expected = state.googleAccount;
+  if (!/^\d{21}$/.test(expected || "")) throw Error("Verified googleAccount (21 digits) required");
+  const root = state.archiveRoot || process.env.NOTEBOOKS_HOME || path.join(os.homedir(), "Memory");
 
-const ownsPage = !state.page;
-const page = state.page || (await context.newPage());
-try {
-  const startUrl = state.notebookId
-    ? "https://notebook.google.com/notebook/" + state.notebookId
-    : "https://notebook.google.com/";
-  if (ownsPage || !state.reuseReady) {
-    await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
-    await page.waitForFunction(() => !!window.WIZ_global_data?.SNlM0e, null, { timeout: 10000 });
+  const direct = state.direct;
+  if (!direct || direct.account !== expected || typeof direct.request !== "function") {
+    throw Error("Authenticated direct NotebookLM session required");
   }
-
+  const summarize = (text, sha256) => {
+    const { status, stdout } = spawnSync(path.join(state.repoDir, "target/release/notebooks"), ["summ"], {
+      input: JSON.stringify({ text, sha256 }) + "\n",
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30000,
+    });
+    if (status !== 0) throw Error("Automatic summary failed");
+    const result = JSON.parse(stdout)[sha256];
+    if (typeof result !== "string" || !result.trim()) throw Error("Missing automatic summary");
+    return result;
+  };
   let memoryParts = [];
   if (mode === "sync-memory" || (mode === "summ-rollover" && state.includeMemory !== false)) {
     const manifestPath = path.join(root, ".data", "memory-manifest.json");
-    if (fs.existsSync(manifestPath)) {
+    if (!fs.existsSync(manifestPath)) throw Error("Missing local memory manifest");
+    {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       if (!Array.isArray(manifest)) throw Error("Invalid memory manifest");
       memoryParts = manifest.map((m, i) => {
@@ -48,7 +56,7 @@ try {
     }
   }
 
-  const result = await page.evaluate(
+  const result = await (
     async ({
       expected,
       mode,
@@ -70,10 +78,10 @@ try {
       COMPACT_TARGET_WORDS,
       SUMM_PART_TARGET_WORDS,
     }) => {
-      const d = window.WIZ_global_data;
+      const d = await direct.notebook(expected);
       if (!d || d.S06Grb !== expected || !d.SNlM0e) throw Error("Account mismatch or missing session");
       async function rpc(method, args, sourcePath = notebookId ? "/notebook/" + notebookId : "/") {
-        const url = new URL("/_/LabsTailwindUi/data/batchexecute", location.origin);
+        const url = new URL("/_/LabsTailwindUi/data/batchexecute", "https://notebook.google.com");
         url.search = new URLSearchParams({
           rpcids: method,
           "source-path": sourcePath,
@@ -82,11 +90,10 @@ try {
           bl: d.cfb2h,
           "f.sid": d.FdrFJe,
         });
-        const timeoutOpt =
-          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-            ? { signal: AbortSignal.timeout(30000) }
-            : {};
-        const r = await fetch(url, {
+        const timeoutOpt = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(30000) }
+          : {};
+        const r = await direct.request(url, {
           method: "POST",
           redirect: "error",
           ...timeoutOpt,
@@ -100,47 +107,50 @@ try {
         const txt = await r.text();
         for (const l of txt.split("\n")) {
           if (!l.startsWith("[[")) continue;
-          const entry = JSON.parse(l).find(x => x[0] === "wrb.fr" && x[1] === method);
+          const entry = JSON.parse(l).find((x) => x[0] === "wrb.fr" && x[1] === method);
           if (entry && typeof entry[2] === "string") return JSON.parse(entry[2]);
         }
         throw Error("Missing wrb.fr payload for " + method);
       }
-      const parseSources = raw =>
-        (Array.isArray(raw) ? raw : []).map(s => ({
+      const parseSources = (raw) =>
+        (Array.isArray(raw) ? raw : []).map((s) => ({
           id: Array.isArray(s?.[0]) ? s[0][0] : null,
           title: typeof s?.[1] === "string" ? s[1] : "",
           docId: typeof s?.[2]?.[0]?.[0] === "string" ? s[2][0][0] : null,
           status: s?.[3]?.[1] ?? null,
         }));
-      const getNb = async id => {
+      const getNb = async (id) => {
         const raw = await rpc("rLM1Ne", [id, null, [2], null, 0], "/notebook/" + id);
         const nb = raw?.[0];
-        if (!Array.isArray(nb)) throw Error("Unexpected notebook schema from rLM1Ne");
+        if (
+          !Array.isArray(nb) || !Array.isArray(nb[1]) || nb[2] !== id ||
+          nb[1].some((s) => typeof s?.[0]?.[0] !== "string" || !s[0][0])
+        ) throw Error("Unexpected notebook schema from rLM1Ne");
         return { id, title: typeof nb?.[0] === "string" ? nb[0] : "", sources: parseSources(nb?.[1]) };
       };
-      const extractFullText = raw => {
+      const extractFullText = (raw) => {
         const out = [];
-        const walk = x => {
+        const walk = (x) => {
           if (typeof x === "string") out.push(x);
-          else if (Array.isArray(x)) for (const v of x) walk(v);
+          else if (Array.isArray(x)) { for (const v of x) walk(v); }
         };
         walk(raw?.[3] ?? []);
         return out.join(" ");
       };
-      const normWs = s => s.replace(/\s+/g, " ").trim();
-      const sha256 = async s => {
+      const normWs = (s) => s.replace(/\s+/g, " ").trim();
+      const sha256 = async (s) => {
         const buf = new TextEncoder().encode(s);
         const dig = await crypto.subtle.digest("SHA-256", buf);
-        return Array.from(new Uint8Array(dig), b => b.toString(16).padStart(2, "0")).join("");
+        return Array.from(new Uint8Array(dig), (b) => b.toString(16).padStart(2, "0")).join("");
       };
-      const cleanDocMeta = t => t.replace(/^\s*Tab\s+\d+\s*\n+/, "").replace(/(?:\s+Arial)+\s*$/, "");
+      const cleanDocMeta = (t) => t.replace(/^\s*Tab\s+\d+\s*\n+/, "").replace(/(?:\s+Arial)+\s*$/, "");
       const readSource = async (nbId, srcId, fromDoc = false) => {
         const raw = await rpc("hizoJc", [[srcId], [2], [2]], "/notebook/" + nbId);
         const rawText = extractFullText(raw);
         const fullText = fromDoc ? cleanDocMeta(rawText) : rawText;
         return { raw, fullText, words: normWs(fullText) ? normWs(fullText).split(" ").length : 0 };
       };
-      const stripWs = s =>
+      const stripWs = (s) =>
         s
           .replace(/^[ \t]*(?:[-*•]+|#+)\s+/gm, "")
           .replace(/={3,}/g, "")
@@ -155,7 +165,7 @@ try {
         }
         return false;
       };
-      const countWords = s => (s.trim() ? s.trim().split(/\s+/).length : 0);
+      const countWords = (s) => (s.trim() ? s.trim().split(/\s+/).length : 0);
       const addTextVerified = async (nbId, partTitle, body) => {
         const added = await rpc(
           "izAoDd",
@@ -177,16 +187,23 @@ try {
         return { sourceId: sid, words, chars: fullText.length, sha256: await sha256(body) };
       };
 
-      const syncMemoryInto = async nbId => {
+      const syncMemoryInto = async (nbId) => {
         const nb = await getNb(nbId);
         const added = [],
           skipped = [],
           removed = [];
-        const wantedTitles = new Set(memoryParts.map(p => p.title));
+        // A title alone is insufficient evidence for deleting an existing source.
+        for (const source of nb.sources.filter((s) => /^NB Memory( \d+)?$/.test(s.title))) {
+          const { fullText } = await readSource(nbId, source.id);
+          if (!/SHA256:\s*[a-f0-9]{64}\s*$/.test(fullText)) {
+            throw Error("Unrecognized existing memory source");
+          }
+        }
+        const wantedTitles = new Set(memoryParts.map((p) => p.title));
         let currentCount = nb.sources.length;
         for (const part of memoryParts) {
-          if (countWords(part.text) > MAX_WORDS) throw Error(part.title + " exceeds 500,000 words");
-          const existing = nb.sources.filter(s => s.title === part.title);
+          if (countWords(part.text) + 2 > MAX_WORDS) throw Error(part.title + " exceeds 500,000 words");
+          const existing = nb.sources.filter((s) => s.title === part.title);
           const marker = "SHA256: " + part.sha256;
           const expectedPayload = part.text + "\n" + marker + "\n";
           let upToDate = false;
@@ -206,15 +223,15 @@ try {
           currentCount++;
           added.push({ title: part.title, sourceId: saved.sourceId, sha256: part.sha256, words: saved.words });
           if (existing.length) {
-            await rpc("tGMBJ", [existing.map(x => [x.id])], "/notebook/" + nbId);
-            removed.push(...existing.map(x => x.id));
+            await rpc("tGMBJ", [existing.map((x) => [x.id])], "/notebook/" + nbId);
+            removed.push(...existing.map((x) => x.id));
             currentCount = Math.max(0, currentCount - existing.length);
           }
         }
-        const stale = nb.sources.filter(s => /^NB Memory( \d+)?$/.test(s.title) && !wantedTitles.has(s.title));
+        const stale = nb.sources.filter((s) => /^NB Memory( \d+)?$/.test(s.title) && !wantedTitles.has(s.title));
         if (stale.length) {
-          await rpc("tGMBJ", [stale.map(x => [x.id])], "/notebook/" + nbId);
-          removed.push(...stale.map(x => x.id));
+          await rpc("tGMBJ", [stale.map((x) => [x.id])], "/notebook/" + nbId);
+          removed.push(...stale.map((x) => x.id));
         }
         return { added, skipped, removed };
       };
@@ -226,7 +243,7 @@ try {
         return {
           account: d.S06Grb,
           count: items.length,
-          notebooks: items.map(n => {
+          notebooks: items.map((n) => {
             const sources = parseSources(n?.[1]);
             return {
               id: typeof n?.[2] === "string" ? n[2] : null,
@@ -291,7 +308,7 @@ try {
         if (!docId || !title) throw Error("docId and title required");
         const nb = await getNb(notebookId);
         // Idempotency guard: if this exact Doc is already attached, verify & reuse it.
-        const existing = nb.sources.find(s => s.docId === docId);
+        const existing = nb.sources.find((s) => s.docId === docId);
         if (existing) {
           const { fullText, words } = await readSource(notebookId, existing.id);
           const verified = typeof text === "string" ? verifyFullContent(text, fullText, true) : fullText.length > 0;
@@ -307,8 +324,9 @@ try {
             chars: fullText.length,
           };
         }
-        if (nb.sources.length >= MAX_SOURCES - RESERVED_SLOTS)
+        if (nb.sources.length >= MAX_SOURCES - RESERVED_SLOTS) {
           throw Error("Not enough free source slots; run compact first");
+        }
         const added = await rpc("izAoDd", [
           [[[docId, "application/vnd.google-apps.document", 1, title]]],
           notebookId,
@@ -344,21 +362,15 @@ try {
       if (mode === "delete-source") {
         const ids = Array.isArray(sourceIds) && sourceIds.length ? sourceIds : sourceId ? [sourceId] : [];
         if (!ids.length) throw Error("sourceId(s) required");
-        await rpc("tGMBJ", [ids.map(x => [x])], "/notebook/" + notebookId);
+        await rpc("tGMBJ", [ids.map((x) => [x])], "/notebook/" + notebookId);
         return { account: d.S06Grb, notebookId, deleted: ids };
       }
       if (mode === "compact") {
         const nb = await getNb(notebookId);
         if (nb.sources.length >= MAX_SOURCES) throw Error("No free slot to stage compacted source");
-        // Strict ownership: if caller passed ownedSourceIds array (even empty []), NEVER fall back to title regex.
-        const ownedSet = new Set(Array.isArray(ownedSourceIds) ? ownedSourceIds : []);
-        const isOwnedTitle = t =>
-          /^NB (Pack \d+ \([0-9a-f]{12}\)|Consolidated \(\d+ sources, \d{4}-\d{2}-\d{2}\))$/.test(t);
-        const candidates = nb.sources.filter(
-          s =>
-            !/^NB Memory( \d+)?$/.test(s.title) &&
-            (requireOwned ? ownedSet.has(s.id) : ownedSet.size ? ownedSet.has(s.id) : isOwnedTitle(s.title)),
-        );
+        if (!requireOwned) throw Error("Compaction requires verified source ownership");
+        const ownedSet = new Set(ownedSourceIds);
+        const candidates = nb.sources.filter((s) => !/^NB Memory( \d+)?$/.test(s.title) && ownedSet.has(s.id));
         const loaded = [];
         for (const s of candidates) {
           const { fullText, words } = await readSource(notebookId, s.id, !!s.docId);
@@ -389,10 +401,10 @@ try {
           };
         }
         if (totalWords > MAX_WORDS) throw Error("Compacted body exceeds 500,000 word limit");
-        const mergedTitle =
-          "NB Consolidated (" + picked.length + " sources, " + new Date().toISOString().slice(0, 10) + ")";
+        const mergedTitle = "NB Consolidated (" + picked.length + " sources, " + new Date().toISOString().slice(0, 10) +
+          ")";
         const saved = await addTextVerified(notebookId, mergedTitle, mergedBody);
-        await rpc("tGMBJ", [picked.map(p => [p.id])], "/notebook/" + notebookId);
+        await rpc("tGMBJ", [picked.map((p) => [p.id])], "/notebook/" + notebookId);
         return {
           account: d.S06Grb,
           notebookId,
@@ -401,7 +413,7 @@ try {
           newTitle: mergedTitle,
           mergedCount: picked.length,
           totalWords,
-          removedSourceIds: picked.map(p => p.id),
+          removedSourceIds: picked.map((p) => p.id),
         };
       }
       if (mode === "sync-memory") {
@@ -431,14 +443,15 @@ try {
             }
             const digest = await sha256(fullText);
             ledger.push({ id: s.id, title: s.title, docId: s.docId || "", status: "covered", words, sha256: digest });
-            const summary = summaries[digest];
-            if (summary !== undefined && (typeof summary !== "string" || !summary.trim()))
+            const reviewed = summaries[digest];
+            const summary = reviewed ?? summarize(fullText, digest);
+            if (typeof summary !== "string" || !summary.trim()) {
               throw Error("Invalid source summary for " + s.id);
+            }
             sections.push({
               id: s.id,
               title: s.title,
-              block:
-                "=== SUMM SOURCE ===\nNotebook: " +
+              block: "=== SUMM SOURCE ===\nNotebook: " +
                 oldTitle +
                 " (" +
                 notebookId +
@@ -450,7 +463,7 @@ try {
                 words +
                 "\nSHA256: " +
                 digest +
-                (summary ? "\nReviewed summary:\n" : "\nBody:\n") +
+                (reviewed ? "\nReviewed summary:\n" : "\nAutomatic excerpts:\n") +
                 (summary || fullText).trim() +
                 "\n",
               words,
@@ -471,8 +484,7 @@ try {
             ledger,
           };
         }
-        const ledgerHeader =
-          "COVERAGE LEDGER\nOld Notebook: " +
+        const ledgerHeader = "COVERAGE LEDGER\nOld Notebook: " +
           oldTitle +
           " (" +
           notebookId +
@@ -504,7 +516,7 @@ try {
           const lines = block.split("\n");
           const chunks = [];
           let buf = "";
-          const pushWords = line => {
+          const pushWords = (line) => {
             const words = line.trim().split(/\s+/).filter(Boolean);
             for (let i = 0; i < words.length; i += limit) {
               chunks.push(words.slice(i, i + limit).join(" "));
@@ -538,8 +550,9 @@ try {
         for (const sec of sections) {
           const subBlocks = splitOversizedBlock(sec.block, SUMM_PART_TARGET_WORDS - 500);
           for (const [si, sb] of subBlocks.entries()) {
-            const tagged =
-              subBlocks.length > 1 ? "[SPLIT " + (si + 1) + "/" + subBlocks.length + " for " + sec.id + "]\n" + sb : sb;
+            const tagged = subBlocks.length > 1
+              ? "[SPLIT " + (si + 1) + "/" + subBlocks.length + " for " + sec.id + "]\n" + sb
+              : sb;
             const w = countWords(tagged);
             if (curWords > 0 && curWords + w > SUMM_PART_TARGET_WORDS) {
               if (curWords > headerWords || partIndex > 1) {
@@ -548,8 +561,7 @@ try {
                   text: cur,
                 });
                 partIndex++;
-                cur =
-                  "CONTINUATION: Summ of " +
+                cur = "CONTINUATION: Summ of " +
                   oldTitle +
                   " (Part " +
                   partIndex +
@@ -557,8 +569,9 @@ try {
                 curWords = countWords(cur);
               }
             }
-            if (countWords(cur + tagged + "\n") > MAX_WORDS)
+            if (countWords(cur + tagged + "\n") > MAX_WORDS) {
               throw Error("Rollover part exceeds 500,000 word limit for " + sec.id);
+            }
             cur += tagged + "\n";
             curWords = countWords(cur);
           }
@@ -579,8 +592,8 @@ try {
             oldTitle,
             coverageComplete: false,
             needsSummarization: true,
-            reason:
-              "Rollover needs " + totalNeeded + " sources. Supply shorter state.rolloverSummaries keyed by SHA-256 to leave room for the next pack.",
+            reason: "Rollover needs " + totalNeeded +
+              " sources. Supply shorter state.rolloverSummaries keyed by SHA-256 to leave room for the next pack.",
             ledger,
           };
         }
@@ -597,9 +610,10 @@ try {
             coverageSha,
             sourceCount: sections.length,
             memorySeparated: memorySkipped.length,
-            parts: parts.map(p => ({ title: p.title, words: countWords(p.text), chars: p.text.length })),
+            parts: parts.map((p) => ({ title: p.title, words: countWords(p.text), chars: p.text.length })),
           };
         }
+        if (targetNotebookId === notebookId) throw Error("Cannot roll over onto the old notebook");
         let newNbId = targetNotebookId || null;
         if (!newNbId) {
           const created = await rpc(
@@ -608,7 +622,7 @@ try {
             "/",
           );
           newNbId = typeof created?.[2] === "string" ? created[2] : null;
-          if (!newNbId) throw Error("Failed creating rollover notebook");
+          if (!newNbId || newNbId === notebookId) throw Error("Failed creating rollover notebook");
         }
         const uploadedParts = [];
         for (const p of parts) {
@@ -631,7 +645,8 @@ try {
         };
       }
       throw Error("Unsupported mode: " + mode);
-    },
+    }
+  )(
     {
       expected,
       mode,
@@ -654,7 +669,5 @@ try {
       SUMM_PART_TARGET_WORDS,
     },
   );
-  console.log(JSON.stringify(result, null, 2));
-} finally {
-  if (ownsPage) await page.close();
+  return result;
 }

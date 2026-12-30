@@ -5,9 +5,15 @@ const fs = await import("node:fs");
 const dir = state.repoDir || process.env.NOTEBOOKS_REPO;
 if (!dir) throw Error("Set state.repoDir or NOTEBOOKS_REPO to the checkout path");
 const scriptsDir = state.scriptsDir || dir;
-const hostname = new URL(state.c.url()).hostname;
-const service = { "claude.ai": "claude", "gemini.google.com": "gemini", "chatgpt.com": "chatgpt" }[hostname];
-if (!service) throw Error("Unsupported provider: " + hostname);
+const origin = new URL(state.c.url()).origin;
+const services = new Map([
+  ["https://claude.ai", ["claude", "claude_duet"]],
+  ["https://gemini.google.com", ["gemini"]],
+  ["https://chatgpt.com", ["chatgpt", "chatgpt_codex", "chatgpt_dots"]],
+  ["https://aistudio.google.com", ["ai_studio"]],
+]).get(origin);
+const service = state.expectedService ?? services?.[0];
+if (!services?.includes(service)) throw Error("Unsupported provider or origin mismatch");
 const provider = fs.readFileSync(scriptsDir + "/extension/" + service + ".js", "utf8");
 const blockedFile = state.blockedFile || null;
 const loadBlocked = () => {
@@ -27,7 +33,7 @@ const saveBlocked = map => {
   if (!blockedFile) return;
   fs.mkdirSync(path.dirname(blockedFile), { recursive: true });
   const tmp = blockedFile + ".tmp." + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(map, null, 2) + "\n", "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
   fs.renameSync(tmp, blockedFile);
 };
 let activeOp = null,
@@ -109,11 +115,16 @@ try {
   console.log(report);
 } catch (e) {
   const msg = e?.message || String(e);
-  const isPermanent404 =
+  const unavailable =
     /(api-http:(404|410):\/backend-api\/(files\/download|conversation)|file-http:(404|410|415)\b)/.test(msg);
-  if (blockedFile && activeCid && isPermanent404) {
+  // Only an individual ChatGPT file denial is deferrable. Never ack the chat.
+  const deniedFile = service === "chatgpt" && activeOp === "file" &&
+    /api-http:403:\/backend-api\/files\/download(?:\s|$)/.test(msg);
+  if (blockedFile && activeCid && (unavailable || deniedFile)) {
+    if (deniedFile && await state.c.evaluate("(" + provider + ')("identify")') !== account) throw Error("Selected account changed");
+    const reason = msg.match(/(?:api|file)-http:[0-9]{3}/)?.[0] || "file unavailable";
     const blocked = loadBlocked();
-    blocked[activeCid] = { error: msg, op: activeOp, file_id: activeFileId, at: new Date().toISOString() };
+    blocked[activeCid] = { error: reason, op: activeOp, file_id: activeFileId, at: new Date().toISOString() };
     saveBlocked(blocked);
     console.log({
       ...(lastReport || {
@@ -131,7 +142,7 @@ try {
         prepared: false,
       }),
       quarantined: activeCid,
-      quarantineError: msg,
+      quarantineError: reason,
     });
   } else {
     throw e;

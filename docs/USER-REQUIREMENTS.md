@@ -22,8 +22,10 @@ Web болон local AI үйлчилгээний чат, Memory, файлыг н
 
 - Бүх web үйлчилгээ (Docs, NotebookLM орно): зөвхөн Private Web API.
 - Official API, official MCP, official export ашиглахгүй.
-- Brave дээрх нэвтэрсэн session-ийг ашиглана.
-- Endpoint бүрийг Playwriter-ээр шалгаж баталгаажуулна.
+- AI web эх сурвалжийн sync-д Brave дээрх нэвтэрсэн session-ийг ашиглана.
+- Google Docs болон NotebookLM-ийн sync/publication нь browser-free Direct Private Web API (HTTP/HTTPS) байна. Sync хийх үед Brave, нээлттэй tab, browser context, extension болон Playwriter шаардахгүй; browser automation/browser fetch рүү fallback хийхгүй.
+- Google Docs болон NotebookLM-ийн зөвшөөрөгдсөн account/session-ийг аюулгүй ашиглаж, Account ID-г баталгаажуулна. Session хүчингүй эсвэл зөвшөөрөлгүй бол зогсоно; cookie/token-ийг log эсвэл энгийн текстэд хадгалахгүй.
+- Endpoint бүрийг Playwriter-ээр зөвхөн анх илрүүлэх, шалгаж баталгаажуулахад ашиглаж болно. Docs/NotebookLM-ийн production sync нь баталгаажсан endpoint-оо browser-гүйгээр шууд дуудна.
 - Танихгүй хариу ирвэл зогсоно.
 - Local session файлыг уншина, өөрчлөхгүй.
 

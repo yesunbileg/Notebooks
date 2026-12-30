@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,7 @@ import test from "node:test";
 
 const bin = new URL("../target/release/notebooks", import.meta.url).pathname;
 const acct = "100000000000000000001";
-const sha256 = s => createHash("sha256").update(s).digest("hex");
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 
 function makeHost(root) {
   const env = { ...process.env, NOTEBOOKS_HOME: root };
@@ -17,7 +17,7 @@ function makeHost(root) {
     assert.equal(r.status, 0, r.stderr || r.stdout);
     return r.stdout;
   };
-  const send = obj => {
+  const send = (obj) => {
     const b = Buffer.from(JSON.stringify({ version: 1, account: acct, ...obj }));
     const sz = Buffer.alloc(4);
     sz.writeUInt32LE(b.length);
@@ -33,7 +33,7 @@ function setupArchiveWithPacks(root, texts) {
   cli("setup");
   const packsDir = join(root, ".data", "packs");
   mkdirSync(packsDir, { recursive: true });
-  const docs = texts.map(t => {
+  const docs = texts.map((t) => {
     const h = sha256(t);
     writeFileSync(join(packsDir, h + ".txt"), t);
     return { sha256: h, parts: ["000000000000"], utf16: t.length, words: t.split(/\s+/).filter(Boolean).length };
@@ -234,76 +234,75 @@ test("google-preflight and publish.mjs block incomplete archive and tampered pac
     const t1 = "Preflight pack alpha\n";
     const { send, docs } = setupArchiveWithPacks(root, [t1]);
     const [d1] = docs;
-    const pubCode = readFileSync(new URL("../publish.mjs", import.meta.url), "utf8");
-    const runPublish = async (ctx, st) => {
-      const logs = [];
-      const fakeConsole = { log: s => logs.push(s) };
-      await new Function("context", "state", "console", "return (async () => {" + pubCode + "})();")(
-        ctx,
-        st,
-        fakeConsole,
-      );
-      return logs;
-    };
-    let newPageCalls = 0;
-    const forbidBrowser = {
-      newPage: async () => {
-        newPageCalls++;
-        throw new Error("remote browser call must not happen");
+    const { publish } = await import("../publish.mjs");
+    let remoteCalls = 0;
+    const forbidRemote = {
+      account: acct,
+      notebook() {
+        remoteCalls++;
+        throw Error("unexpected remote operation");
+      },
+      request() {
+        remoteCalls++;
+        throw Error("unexpected remote operation");
       },
     };
-
+    const runPublish = (direct, st) => publish({ ...st, direct });
     // 1. Ready archive passes preflight without binding google_account.
     const ready = send({ op: "google-preflight" });
     assert.equal(ready.ok, true);
     assert.equal(ready.ready, true);
     assert.equal(ready.checked, 1);
 
-    // 2. Incomplete archive (unbuilt message) blocks publish.mjs BEFORE any context.newPage().
+    // 2. Incomplete archive (unbuilt message) blocks publish.mjs BEFORE any HTTP request.
     const r = spawnSync(
       "python3",
       [
         "-c",
-        `import sqlite3; c=sqlite3.connect(${JSON.stringify(join(root, ".data", "archive.sqlite"))}); c.execute(\"INSERT OR IGNORE INTO conversation(service,account,native_id,title) VALUES('claude','a','unbuilt','t')\"); c.execute(\"INSERT INTO message(conversation_id,native_id,revision,seq,role,at_ms,text,sha256) SELECT min(id),'unbuilt',1,99,'USER',0,'x','x' FROM conversation\"); c.commit()`,
+        `import sqlite3; c=sqlite3.connect(${
+          JSON.stringify(join(root, ".data", "archive.sqlite"))
+        }); c.execute(\"INSERT OR IGNORE INTO conversation(service,account,native_id,title) VALUES('claude','a','unbuilt','t')\"); c.execute(\"INSERT INTO message(conversation_id,native_id,revision,seq,role,at_ms,text,sha256) SELECT min(id),'unbuilt',1,99,'USER',0,'x','x' FROM conversation\"); c.commit()`,
       ],
       { encoding: "utf8" },
     );
     assert.equal(r.status, 0, r.stderr);
     assert.equal(send({ op: "google-preflight" }).ok, false);
     await assert.rejects(() =>
-      runPublish(forbidBrowser, {
+      runPublish(forbidRemote, {
         repoDir: process.cwd(),
         archiveRoot: root,
         googleAccount: acct,
         notebookId: "nb-qa-1",
-      }),
+      })
     );
-    assert.equal(newPageCalls, 0);
+    assert.equal(remoteCalls, 0);
 
     // Remove the unbuilt message again.
     const r2 = spawnSync(
       "python3",
       [
         "-c",
-        `import sqlite3; c=sqlite3.connect(${JSON.stringify(join(root, ".data", "archive.sqlite"))}); c.execute(\"DELETE FROM message WHERE native_id='unbuilt'\"); c.commit()`,
+        `import sqlite3; c=sqlite3.connect(${
+          JSON.stringify(join(root, ".data", "archive.sqlite"))
+        }); c.execute(\"DELETE FROM message WHERE native_id='unbuilt'\"); c.commit()`,
       ],
       { encoding: "utf8" },
     );
     assert.equal(r2.status, 0, r2.stderr);
 
-    // 3. Tampered pack hash blocks publish.mjs BEFORE any context.newPage().
+    // 3. Tampered pack hash blocks publish.mjs BEFORE any HTTP request.
     const packFile = join(root, ".data", "packs", d1.sha256 + ".txt");
     writeFileSync(packFile, "TAMPERED\n");
     assert.equal(send({ op: "google-preflight" }).ok, false);
     await assert.rejects(() =>
-      runPublish(forbidBrowser, {
+      runPublish(forbidRemote, {
         repoDir: process.cwd(),
         archiveRoot: root,
         googleAccount: acct,
         notebookId: "nb-qa-1",
-      }),
+      })
     );
-    assert.equal(newPageCalls, 0);
+    assert.equal(remoteCalls, 0);
     writeFileSync(packFile, t1);
 
     // 4. Duplicate document_id binding rejected cleanly by preflight and google-plan.
@@ -348,40 +347,16 @@ test("google-preflight and publish.mjs block incomplete archive and tampered pac
       false,
     );
 
-    // Mock NotebookLM browser page for followRollover replay check.
-    const mockRpcUrls = [];
-    const fakePage = {
-      goto: async url => {
-        mockRpcUrls.push(url);
+    const replayOut = await runPublish(
+      {
+        account: acct,
+        notebook: async () => ({ S06Grb: acct, SNlM0e: "fake", cfb2h: "b", FdrFJe: "f" }),
+        request: async (url) => {
+          assert.equal(url.searchParams.get("rpcids"), "rLM1Ne");
+          const data = [["Summ of Old NB", [[["summ-1"], "Summ of Old NB", null, [null, 2]]], "nb-new"]];
+          return new Response(JSON.stringify([["wrb.fr", "rLM1Ne", JSON.stringify(data)]]));
+        },
       },
-      waitForFunction: async () => {},
-      evaluate: async (fn, arg) => {
-        const origFetch = globalThis.fetch;
-        const origWin = globalThis.window;
-        const origLoc = globalThis.location;
-        globalThis.window = { WIZ_global_data: { S06Grb: acct, SNlM0e: "fake", cfb2h: "b", FdrFJe: "f" } };
-        globalThis.location = { origin: "https://notebook.google.com" };
-        globalThis.fetch = async (url, init) => {
-          const body = String(init?.body || "");
-          assert.ok(!body.includes("izAoDd"), "must not re-upload pack already covered by prior rollover");
-          const payload = JSON.stringify([["Summ of Old NB", [[["summ-1"], "Summ of Old NB", null, [null, 2]]]]]);
-          return {
-            ok: true,
-            text: async () => ")]}'\n" + JSON.stringify([["wrb.fr", "rLM1Ne", payload]]),
-          };
-        };
-        try {
-          return await fn(arg);
-        } finally {
-          globalThis.fetch = origFetch;
-          globalThis.window = origWin;
-          globalThis.location = origLoc;
-        }
-      },
-      close: async () => {},
-    };
-    const replayLogs = await runPublish(
-      { newPage: async () => fakePage },
       {
         repoDir: process.cwd(),
         archiveRoot: root,
@@ -391,12 +366,148 @@ test("google-preflight and publish.mjs block incomplete archive and tampered pac
         skipMemory: true,
       },
     );
-    const replayOut = JSON.parse(replayLogs.at(-1));
+
     assert.equal(replayOut.ok, true);
     assert.equal(replayOut.notebookId, "nb-new");
     assert.equal(replayOut.attached.length, 0);
     assert.equal(replayOut.skippedSources.length, 1);
     assert.equal(replayOut.skippedSources[0].coveredByRollover, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("direct private HTTP publishes 24 packs with exact readback and zero duplicate writes", async () => {
+  const { publish } = await import("../publish.mjs");
+  const { directSession } = await import("../direct.mjs");
+  const root = mkdtempSync(join(tmpdir(), "nb-direct-"));
+  try {
+    const texts = Array.from({ length: 24 }, (_, i) => "Чат " + i + " — content");
+    setupArchiveWithPacks(root, texts);
+    const docs = new Map(), sources = [];
+    let writes = 0;
+    const direct = directSession({
+      account: acct,
+      notebook: async () => ({ S06Grb: acct, SNlM0e: "test", cfb2h: "a", FdrFJe: "b" }),
+      document: async (id) => {
+        const content = docs.get(id);
+        return {
+          "docs-pid": acct,
+          id,
+          saveUrl: "https://docs.google.com/document/d/" + id + "/save?id=" + id + "&token=test&sid=stub",
+          chunks: [{
+            revision: content ? 2 : 1,
+            parts: [{ commands: content ? [{ ty: "is", ibi: 1, s: content }] : [] }],
+          }],
+        };
+      },
+      authorizedFetch: async (url, init) => {
+        if (url.pathname.endsWith("/create")) {
+          const id = "test_document_00000000" + docs.size;
+          docs.set(id, "");
+          writes++;
+          return new Response(null, { status: 302, headers: { location: "/document/d/" + id + "/edit" } });
+        }
+        if (url.pathname.endsWith("/save")) {
+          const id = url.searchParams.get("id");
+          docs.set(id, JSON.parse(init.body.get("bundles"))[0].commands[0].s);
+          writes++;
+          return Response.json({
+            metadata: { serverRevision: 1, needsTransformOnClient: false },
+            revisionRanges: [[2, 2]],
+          });
+        }
+        const method = url.searchParams.get("rpcids");
+        const args = JSON.parse(JSON.parse(init.body.get("f.req"))[0][0][1]);
+        let data;
+        if (method === "rLM1Ne") data = [["My NB", sources, "nb-test"]];
+        else if (method === "izAoDd") {
+          const id = args[0][0][0][0], sid = "source-" + sources.length;
+          sources.push([[sid], "Test", [[id]]]);
+          writes++;
+          data = [[[[sid]]]];
+        } else if (method === "hizoJc") {
+          const source = sources.find((s) => s[0][0] === args[0][0]);
+          data = [null, null, null, [docs.get(source[2][0][0])]];
+        } else throw Error("unknown RPC");
+        return Response.json([["wrb.fr", method, JSON.stringify(data)]]);
+      },
+    });
+    const opts = {
+      direct,
+      googleAccount: acct,
+      notebookId: "nb-test",
+      archiveRoot: root,
+      repoDir: process.cwd(),
+      skipMemory: true,
+    };
+    await assert.rejects(publish({ ...opts, direct: null }), /Authenticated direct/);
+    assert.equal(writes, 0);
+    const first = await publish(opts);
+    assert.equal(first.attached.length, 24);
+    assert.deepEqual([...docs.values()], texts);
+    assert.equal(writes, 72);
+    const again = await publish(opts);
+    assert.equal(again.skippedSources.length, 24);
+    assert.equal(writes, 72);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rollover reads 49 sources, automatically summarizes each, carries memory and keeps the old 50", async () => {
+  const { notebook } = await import("../notebooklm.mjs");
+  const root = mkdtempSync(join(tmpdir(), "nb-rollover-"));
+  try {
+    makeHost(root).cli("setup");
+    const mem = "Persistent memory";
+    writeFileSync(join(root, ".data/memory-1.txt"), mem);
+    writeFileSync(
+      join(root, ".data/memory-manifest.json"),
+      JSON.stringify([{ title: "NB Memory", sha256: sha256(mem) }]),
+    );
+    const old = Array.from({ length: 50 }, (_, i) => [["old-" + i], i === 49 ? "NB Memory" : "Source " + i]);
+    const fresh = [], saved = new Map();
+    let creates = 0;
+    const direct = {
+      account: acct,
+      notebook: async () => ({ S06Grb: acct, SNlM0e: "test", cfb2h: "a", FdrFJe: "b" }),
+      request: async (url, init) => {
+        const method = url.searchParams.get("rpcids");
+        const args = JSON.parse(JSON.parse(init.body.get("f.req"))[0][0][1]);
+        let data;
+        if (method === "rLM1Ne") {
+          data = [[args[0] === "old" ? "Old" : "Summ of Old", args[0] === "old" ? old : fresh, args[0]]];
+        } else if (method === "CCqFvf") {
+          creates++;
+          data = [null, null, "new"];
+        } else if (method === "izAoDd") {
+          assert.equal(args[1], "new");
+          const [title, text] = args[0][0][1], sid = "new-" + fresh.length;
+          fresh.push([[sid], title]);
+          saved.set(sid, text);
+          data = [[[[sid]]]];
+        } else if (method === "hizoJc") {
+          const id = args[0][0];
+          data = [null, null, null, [saved.get(id) ?? id + " " + "word ".repeat(1500)]];
+        } else throw Error("unexpected mutation");
+        return Response.json([["wrb.fr", method, JSON.stringify(data)]]);
+      },
+    };
+    const out = await notebook({
+      direct,
+      repoDir: process.cwd(),
+      archiveRoot: root,
+      googleAccount: acct,
+      notebookId: "old",
+      nblmOp: "summ-rollover",
+    });
+    assert.equal(out.coverageComplete, true);
+    assert.equal(out.sourceCount, 49);
+    assert.equal(creates, 1);
+    assert.deepEqual(fresh.map((s) => s[1]), ["Summ of Old", "NB Memory"]);
+    assert.equal(saved.get("new-0").split("Automatic excerpts:").length, 50);
+    assert.ok(saved.get("new-1").includes(mem));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

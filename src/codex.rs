@@ -269,7 +269,7 @@ pub fn history(
     let db = read_only(&path)?;
     let mut query = db.prepare(
         "SELECT item_type, created_at_ms, item_json FROM thread_items
-         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage')
+         WHERE thread_id = ?1 AND item_type IN ('userMessage', 'agentMessage', 'commandExecution')
          ORDER BY rollout_ordinal",
     )?;
     let mut out = Vec::new();
@@ -287,6 +287,28 @@ fn history_thread(id: &str, rows: Vec<(String, i64, String)>) -> Result<Option<C
     let mut messages = Vec::new();
     for (kind, at_ms, json) in rows {
         let item: Value = serde_json::from_str(&json)?;
+        if kind == "commandExecution" {
+            let key = item["id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or("execution without id")?;
+            let mut detail = serde_json::Map::new();
+            detail.insert("type".into(), Value::String(kind));
+            if let Some(status) = item["status"].as_str() {
+                detail.insert("status".into(), Value::String(status.into()));
+            }
+            for field in ["exitCode", "durationMs"] {
+                if let Some(n) = item[field].as_i64() {
+                    detail.insert(field.into(), n.into());
+                }
+            }
+            messages.push(Message::execution(
+                format!("history:{key}"),
+                at_ms,
+                Value::Object(detail).to_string(),
+            ));
+            continue;
+        }
         let (role, text) = if kind == "agentMessage" {
             (
                 Role::Ai,
@@ -409,4 +431,23 @@ mod tests {
         assert_ne!(convs[0].messages[0].id, convs[0].messages[1].id);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn history_execution_keeps_metadata_only() {
+    let item = serde_json::json!({"id":"job","status":"completed","exitCode":0,"durationMs":10,"command":"secret","aggregatedOutput":"secret"});
+    let c = history_thread(
+        "test",
+        vec![("commandExecution".into(), 1000, item.to_string())],
+    )
+    .unwrap()
+    .unwrap();
+    let m = &c.messages[0];
+    assert!(m.role == Role::Execution);
+    assert_eq!(m.id, "history:job");
+    assert!(!m.text.contains("secret"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&m.text).unwrap()["exitCode"],
+        0
+    );
 }

@@ -170,6 +170,13 @@ test("ai_studio adapter lists with pagination, reads chunks/fileMeta, fails clos
     assert.equal(first.done, 2);
     assert.equal(first.new, 3);
     assert.equal(first.empty, 1);
+    assert.equal(first.filesPending, 1);
+    assert.equal(first.filesVerified, 0);
+    const packDir = path.join(home, ".data/packs");
+    const manifest = JSON.parse(fs.readFileSync(path.join(packDir, "manifest.json"), "utf8"));
+    const prepared = manifest.documents.map(doc => fs.readFileSync(path.join(packDir, doc.sha256 + ".txt"), "utf8")).join("");
+    assert.doesNotMatch(prepared, /Attachment metadata: |blocked_cors_reencoded|blocked_drive_auth/);
+    assert.match(prepared, /driveImgId1/);
 
     const replay = await syncCtx.syncBatch({
       service: "ai_studio",
@@ -289,4 +296,27 @@ test("ai_studio preserves both drive refs on file-only chunk, rejects wrong prom
     },
   );
   await assert.rejects(() => w3Drift("list", acct), /Unsupported AI Studio response/);
+});
+
+test("AI Studio leaves missing times unknown on the wire and in Rust", async () => {
+  const acct = "333333333333333333333";
+  const chunk = ["content"];
+  chunk[8] = "user";
+  const root = ["prompts/no-time"];
+  root[13] = [[chunk]];
+  const provider = makeAiStudioEnv(acct, "s@example.com", { ResolveDriveResource: () => [root] });
+  const chat = await provider("read", acct, {id: root[0]});
+  assert.equal(chat.messages[0].at, null);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nb-unknown-"));
+  try {
+    assert.equal(spawnSync(bin, ["setup"], {env: {...process.env, NOTEBOOKS_HOME:home}}).status,0);
+    const send = makeNativeSender(home);
+    assert.equal(send(chat).new,1);
+    assert.equal(send(chat).skipped,1);
+    assert.equal(spawnSync(bin, ["build"], {env: {...process.env, NOTEBOOKS_HOME:home}}).status,0);
+    const out = path.join(home, ".data/outbox");
+    const text = fs.readFileSync(path.join(out,fs.readdirSync(out)[0]),"utf8");
+    assert.doesNotMatch(text,/1970-/);
+    assert.match(text,/content/);
+  } finally { fs.rmSync(home,{recursive:true,force:true}); }
 });

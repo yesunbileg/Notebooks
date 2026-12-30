@@ -59,7 +59,8 @@ function renderState(state) {
           " · skipped " +
           (t.skipped || 0) +
           " · files " +
-          (t.filesVerified || 0)
+          (t.filesVerified || 0) +
+          " · metadata only " + (t.filesPending || 0)
         : "");
   } else if (state.message) el("report").textContent = state.message;
   const list = el("list");
@@ -167,7 +168,7 @@ async function loadNotebookStatus() {
         (s.live ? "" : " · cached");
       return;
     }
-    el("nblm").textContent = "NotebookLM: open a signed-in tab to check capacity";
+    el("nblm").textContent = "NotebookLM: capacity unavailable offline";
   } catch {}
 }
 (async () => {

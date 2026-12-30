@@ -130,7 +130,7 @@ async function ai_studio(op, expected, id) {
   if (Array.isArray(root[13])) check(root[13][0] === null || root[13][0] === undefined || Array.isArray(root[13][0]));
   const model = typeof root[3]?.[2] === "string" && root[3][2].trim() ? root[3][2].trim() : null;
   const title = typeof root[4]?.[0] === "string" ? root[4][0] : typeof id.title === "string" ? id.title : "";
-  const fallbackAt = toMs(root[4]?.[4]?.[0]) ?? 0;
+  const fallbackAt = toMs(root[4]?.[4]?.[0]);
   const chunks = Array.isArray(root[13]?.[0]) ? root[13][0] : [];
   const messages = [];
   const occurrences = new Map();

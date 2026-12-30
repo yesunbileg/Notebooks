@@ -19,7 +19,7 @@ pub fn run(store: &Store) -> Result<usize> {
     private_dir(&out)?;
     let mut sql = store
         .db
-        .prepare("SELECT file_id,sha256 FROM part ORDER BY conversation_id,number")?;
+        .prepare("SELECT p.file_id,p.sha256,c.service,c.id,p.number FROM part p JOIN conversation c ON c.id=p.conversation_id ORDER BY p.conversation_id,p.number")?;
     let mut rows = sql.query([])?;
     let mut doc = String::new();
     let mut ids = Vec::new();
@@ -62,10 +62,18 @@ pub fn run(store: &Store) -> Result<usize> {
         if frozen.contains(&id) {
             continue;
         }
-        let text = clean(&fs_check(
-            &dir.join("outbox").join(format!("{id}.md")),
-            &hash,
-        )?);
+        let mut raw = fs_check(&dir.join("outbox").join(format!("{id}.md")), &hash)?;
+        let service: String = row.get(2)?;
+        if matches!(service.as_str(), "gemini" | "ai_studio")
+            && raw.contains("\nAttachment metadata: ")
+        {
+            let mut q=store.db.prepare_cached("SELECT text FROM message WHERE conversation_id=? AND part=? AND instr(text,char(10)||'Attachment metadata: ')>0")?;
+            let mut messages = q.query([row.get::<_, i64>(3)?, row.get::<_, i64>(4)?])?;
+            while let Some(m) = messages.next()? {
+                project_files(&mut raw, &service, &m.get::<_, String>(0)?)?;
+            }
+        }
+        let text = clean(&raw);
         let u = text.encode_utf16().count();
         let words = text.split_whitespace().count();
         if u > UNITS || words > WORDS {
@@ -107,6 +115,54 @@ pub fn run(store: &Store) -> Result<usize> {
         }))?,
     )?;
     Ok(count)
+}
+
+/// Match only complete archived messages. Never filter arbitrary lines of pasted text.
+fn project_files(body: &mut String, service: &str, message: &str) -> Result<()> {
+    let Some((prefix, meta)) = message.rsplit_once("\nAttachment metadata: ") else {
+        return Ok(());
+    };
+    let Ok(files) = serde_json::from_str::<Vec<Value>>(meta) else {
+        return Ok(());
+    };
+    let mut display = Vec::new();
+    for f in files {
+        match (service, f["source"].as_str(), f["status"].as_str()) {
+            ("gemini", Some("gemini_generated_image"), Some("blocked_cors_reencoded")) => {
+                display.push(format!(
+                    "File: {} | ID: ",
+                    f["name"].as_str().unwrap_or_default()
+                ));
+            }
+            ("ai_studio", Some("ai_studio_drive_ref"), Some("blocked_drive_auth")) => {
+                let id = f["id"].as_str().ok_or("missing Drive id")?;
+                if !prefix.contains(&format!("[Drive image: {id}]"))
+                    && !prefix.contains(&format!("[Drive file: {id}]"))
+                {
+                    display.push(format!("Drive ID: {id}"));
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    if meta == "[]" {
+        return Ok(());
+    }
+    if display.iter().any(|s| s.chars().any(char::is_control)) {
+        return Err("invalid attachment label".into());
+    }
+    let mut matches = body.match_indices(message);
+    let (at, _) = matches.next().ok_or("attachment spans multiple parts")?;
+    if matches.next().is_some() {
+        return Err("ambiguous attachment placement".into());
+    }
+    let mut suffix = String::new();
+    for label in display {
+        suffix.push('\n');
+        suffix.push_str(&label);
+    }
+    body.replace_range(at + prefix.len()..at + message.len(), &suffix);
+    Ok(())
 }
 
 /// Published source text rejects control characters. The archive keeps the original.
@@ -154,7 +210,7 @@ fn published(store: &Store, out: &std::path::Path) -> Result<Vec<Value>> {
     Ok(kept)
 }
 
-fn fs_check(path: &std::path::Path, hash: &str) -> Result<String> {
+pub(crate) fn fs_check(path: &std::path::Path, hash: &str) -> Result<String> {
     let s = std::fs::read_to_string(path)?;
     if sha256_hex(s.as_bytes()) != hash {
         return Err("content hash mismatch".into());

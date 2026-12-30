@@ -328,3 +328,81 @@ fn lost_rollout_does_not_duplicate_prompts_with_truncated_timestamps() {
         assert!(sandbox.run("status").1.contains("Messages: 2\n"));
     }
 }
+
+#[test]
+fn execution_history_preserves_prompt_fallback_and_replays_once() {
+    let sandbox = Sandbox::new("history-execution");
+    let codex = sandbox.0.join("codex");
+    rusqlite::Connection::open(codex.join("state_5.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE threads(id TEXT,title TEXT,first_user_message TEXT,created_at INTEGER);
+         INSERT INTO threads VALUES ('mixed','','user prompt',1),('activity','','',2);",
+        )
+        .unwrap();
+    let history = rusqlite::Connection::open(codex.join("thread_history_1.sqlite")).unwrap();
+    history.execute_batch("CREATE TABLE thread_items(thread_id TEXT,item_type TEXT,created_at_ms INTEGER,item_json TEXT,rollout_ordinal INTEGER)").unwrap();
+    for id in ["mixed", "activity"] {
+        history
+            .execute(
+                "INSERT INTO thread_items VALUES(?1,'commandExecution',3000,?2,1)",
+                [
+                    id,
+                    r#"{"id":"run","command":"PRIVATE","aggregatedOutput":"PRIVATE","exitCode":0}"#,
+                ],
+            )
+            .unwrap();
+    }
+    drop(history);
+    for cmd in ["setup", "sync", "sync", "build"] {
+        let (ok, log) = sandbox.run(cmd);
+        assert!(ok, "{log}");
+    }
+    let db = rusqlite::Connection::open(sandbox.0.join("Memory/.data/archive.sqlite")).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM activity"), 2);
+    assert_eq!(
+        count("SELECT count(*) FROM activity WHERE detail LIKE '%PRIVATE%'"),
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM message"), 1);
+    let docs = sandbox.outbox();
+    assert_eq!(docs.len(), 1);
+    assert!(docs[0].contains("user prompt") && !docs[0].contains("PRIVATE"));
+}
+
+#[test]
+fn summ_packs_checks_every_document_before_output() {
+    let sandbox = Sandbox::new("summ-packs");
+    let home = sandbox.0.join("Memory");
+    let dir = home.join(".data/packs");
+    fs::create_dir_all(&dir).unwrap();
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    fs::write(dir.join(format!("{sha}.txt")), "abc").unwrap();
+    let bad = "0".repeat(64);
+    fs::write(dir.join(format!("{bad}.txt")), "changed").unwrap();
+    for ids in [
+        vec![sha],
+        vec![],
+        vec![sha, sha],
+        vec![sha, "../bad"],
+        vec![sha, &bad],
+    ] {
+        let docs: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"sha256":id}))
+            .collect();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::json!({"documents":docs}).to_string(),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_notebooks"))
+            .args(["summ", "--packs"])
+            .env("NOTEBOOKS_HOME", &home)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ids == [sha]);
+        assert_eq!(out.stdout.is_empty(), ids != [sha]);
+    }
+}

@@ -1,3 +1,5 @@
+> Historical browser experiments only. For current browser-free publication requirements and test coverage see [publication status](docs/README-full.md#google-publication-status).
+
 # Browser verification, 2026-12-28
 
 A Playwriter run used a new private QA document named Notebooks QA 20261228.

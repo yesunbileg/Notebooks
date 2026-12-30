@@ -418,7 +418,7 @@ async function syncAccounts({
   const queue = interleaveByService(rawQueue);
 
   const results = [];
-  const totals = { new: 0, changed: 0, skipped: 0, filesVerified: 0 };
+  const totals = { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
   const activeKeys = new Set();
   const limiters = new Map();
   const fileSem = createSemaphore(clampConcurrency(fileConcurrency, DEFAULT_FILE_CONCURRENCY));
@@ -455,9 +455,9 @@ async function syncAccounts({
 
     const limiter = getServiceLimiter(limiters, entry.provider.key, serviceLimits);
     const taintedTabs = new Set();
-    const accTotals = { new: 0, changed: 0, skipped: 0, filesVerified: 0 };
+    const accTotals = { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
     let restart = !resume;
-    let lastReport = { total: 0, done: 0, new: 0, changed: 0, skipped: 0, filesVerified: 0 };
+    let lastReport = { total: 0, done: 0, new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
 
     onAccountState(key, {
       key,

@@ -175,6 +175,13 @@ test("gemini adapter extracts timestamps, models, branch parents, fileMeta, save
     assert.equal(first.done, 2);
     assert.equal(first.new, 4);
     assert.equal(first.empty, 1);
+    assert.equal(first.filesPending, 1);
+    assert.equal(first.filesVerified, 0);
+    const packDir = path.join(home, ".data/packs");
+    const manifest = JSON.parse(fs.readFileSync(path.join(packDir, "manifest.json"), "utf8"));
+    const prepared = manifest.documents.map(doc => fs.readFileSync(path.join(packDir, doc.sha256 + ".txt"), "utf8")).join("");
+    assert.doesNotMatch(prepared, /Attachment metadata: |blocked_cors_reencoded|blocked_drive_auth/);
+    assert.match(prepared, /watermarked_img_test/);
 
     const mem = fs.readFileSync(path.join(home, ".data/memory-1.txt"), "utf8");
     assert.match(mem, /\[id1\]\nFirst fact/);
@@ -315,4 +322,17 @@ test("gemini preserves file-only candidate with null text slot, resolves branch 
     },
   );
   await assert.rejects(() => w3Drift("list", acct), /Unsupported Gemini response/);
+});
+
+test("saved_info pagination deduplicates exact overlaps and rejects a conflicting snapshot", async () => {
+  const account = "111111111111111111111";
+  for (const text of ["original", "changed"]) {
+    const provider = makeGeminiEnv(account, "u@example.com", {
+      ZKcapf: args => args.length === 1
+        ? [[["id", "original"]], "next"]
+        : [[["id", text]], null],
+    });
+    if (text === "original") assert.equal((await provider("memory", account)).entries.saved_info, "[id]\noriginal");
+    else await assert.rejects(provider("memory", account), /Unsupported Gemini response/);
+  }
 });

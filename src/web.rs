@@ -69,7 +69,7 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
             "assistant" => Role::Ai,
             _ => return Err("invalid role".into()),
         };
-        let at_ms = if matches!(service, "gemini" | "chatgpt")
+        let at_ms = if matches!(service, "gemini" | "ai_studio" | "chatgpt")
             && row.get("at").is_some_and(Value::is_null)
         {
             i64::MIN

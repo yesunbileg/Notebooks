@@ -4,13 +4,21 @@ const fs = await import("node:fs");
 const dir = state.repoDir || process.env.NOTEBOOKS_REPO;
 if (!dir) throw Error("Set state.repoDir or NOTEBOOKS_REPO to the checkout path");
 const scriptsDir = state.scriptsDir || dir;
-const hostMap = { chatgpt: "https://chatgpt.com/", claude: "https://claude.ai/", gemini: "https://gemini.google.com/" };
+const hostMap = {
+  claude: "https://claude.ai/",
+  claude_duet: "https://claude.ai/",
+  chatgpt: "https://chatgpt.com/",
+  chatgpt_codex: "https://chatgpt.com/",
+  chatgpt_dots: "https://chatgpt.com/",
+  gemini: "https://gemini.google.com/",
+  ai_studio: "https://aistudio.google.com/",
+};
 const svc = state.service || "chatgpt";
 const expected = state.expectedAccount;
 if (!expected || typeof expected !== "string")
   throw Error("expectedAccount is required for safe container/account binding");
 const prefix = hostMap[svc];
-if (!prefix) throw Error("Unsupported service: " + svc);
+if (!Object.hasOwn(hostMap, svc)) throw Error("Unsupported service: " + svc);
 
 const providerCode = fs.readFileSync(scriptsDir + "/extension/" + svc + ".js", "utf8");
 const candidates = context.pages().filter(p => p.url().startsWith(prefix));

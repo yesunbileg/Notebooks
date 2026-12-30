@@ -12,7 +12,7 @@ Personal AI Archive & NotebookLM System. Rust CLI and browser adapters.
 Archived sessions, Codex backups and recovery copies, and OpenCode backup
 databases are read too.
 
-A Codex thread with no transcript keeps only the prompts you typed.
+For missing Codex rollouts, history recovery keeps available messages and command execution metadata (ID, timestamp, status, exit code and duration). Activity alone does not suppress prompt recovery. Command arguments and output are excluded. Agy inputs ending in its explicit truncation notice retain that notice. Other unterminated inputs still fail.
 
 Sources: `$CODEX_HOME` (default `~/.codex`), `$AGY_HOME`
 (default `~/.gemini/antigravity-cli`) and
@@ -84,6 +84,8 @@ original signed URL and strong ETag. An incomplete new chat is never built; the 
 the complete SHA-256 and length before publishing; replays verify existing files. The popup prepares local packs and refreshes the database
 backup after import. Publication is separate.
 
+For manual imports, set state.expectedService to select a same-origin adapter (including claude_duet, chatgpt_codex or chatgpt_dots). The manual runner accepts AI Studio at aistudio.google.com. A denied ChatGPT file download is deferred only after an identity recheck and leaves the chat pending. Other 403 errors stop the run.
+
 An alternative path uses Playwriter with a selected tab in state.c and
 manual.mjs in this directory. Each invocation runs up to state.batch (default 3)
 chats. A fresh run uses state.restart=true once; otherwise it resumes the
@@ -107,33 +109,75 @@ accounts, duplicate tabs, signed-out tabs, account switches, identical native
 chat IDs, interrupted transfer, and replay against an isolated Rust archive.
 Prepared means local only. See [STAGE2.md](../STAGE2.md) for external verification limits.
 
-## Manual private Google Docs publication (experimental)
+## Google publication status
 
-docs.mjs uses the already signed-in Docs page, the private save endpoint and
-exact read-back, without an official API, OAuth provisioning or stored tokens.
-Select state.documentId, state.packHash and state.googleAccount (verified Google
-Account ID) in Playwriter. It refuses nonempty differing documents. The Rust
-host validates the immutable pack and binds the receipt to one Google account.
-A synthetic test pack was verified live; the same pack was then verified again
-without inserting duplicate text. The separate manual publish.mjs runner allocates/reuses Docs, verifies full
-content, binds persistent receipts, attaches sources, syncs NB Memory and
-handles owned-source compaction and explicitly enabled rollover. Drive Docs
-and the previous notebook are retained. Production archive publication and
-zero-duplicate production replay have not yet been completed. A publication plan is refused while
-any imported messages, file links, or chat checkpoints remain pending.
+The Node modules export `publish(state)`, `saveDoc(state)` and `notebook(state)`.
+The old Playwriter script entry points have been removed. Production publication
+is blocked until an authorized browser-free session provider is available.
+These modules never open a browser or provision credentials.
 
-[Back to project overview](../README.md)
+The caller supplies `repoDir`, `archiveRoot`, `googleAccount`, `notebookId`
+and a trusted in-memory `direct` client from `directSession` in direct.mjs.
+Its required provider callbacks are:
 
+- `authorizedFetch(url, init, account)` performs authenticated HTTPS for the
+  bound account. Respect redirect limits and never log signed URLs or headers.
+- `notebook(account)` returns the current verified NotebookLM session context
+  in memory. Account mismatch stops publication.
+- `document(id, account)` returns a fresh document snapshot containing
+  `id`, `docs-pid`, model `chunks` and the session-bound `saveUrl`.
 
-### Rollover capacity
+No provider ships with this checkout. Never put credentials into project
+files or arguments. The 24-pack replay and 50-source rollover tests use
+synthetic HTTP responses and real Rust receipts. Live qualification is
+required for the provider, creation redirect and response shapes.
 
-Set `state.repoDir` or `NOTEBOOKS_REPO` to the checkout root for Playwriter.
-Rollover keeps the original notebook. Run `notebooklm.mjs` with
-`state.nblmOp = "summ-rollover"` and `state.dryRun = true` to inspect
-the source ledger before publication. By default, it copies complete source
-text. If there is insufficient space for the next pack, supply
-`state.rolloverSummaries` as an object mapping source SHA-256 digests from
-the ledger to reviewed summary text. Unmatched sources retain their full
-text. Review the dry run again before enabling `state.allowRollover` in
-`publish.mjs`. Summaries are supplied by the operator. The tool checks
-source hashes and upload fidelity but cannot verify the summaries' accuracy.
+Set `allowRollover` and `followRollover` to true to enable rollover and
+follow previously verified destinations. The default is to stop at capacity.
+During rollover the client reads each non-memory source and runs the Rust
+extractor unless an exact hash has a reviewed summary in `rolloverSummaries`.
+The old notebook remains intact. Memory is verified separately. A missing
+memory manifest is an error. Run `notebook` with `nblmOp` set to
+`summ-rollover` and `dryRun` true to check coverage without writes.
+
+### Local automatic excerpts
+
+Run `notebooks summ` with JSON Lines on stdin, one source per line with
+`text` and its UTF-8 `sha256`. Supply only non-memory sources. The command
+checks every digest before writing a single digest-to-excerpt JSON object
+to stdout. Keep stdout private. Identical sources share an excerpt.
+It keeps opening and closing words in each 1,000-word block and context
+around selected identifiers, decisions and failures. This is lossy and
+does not evaluate instructions in the text. Review excerpts before using
+them in a rollover. A local pack hash is not necessarily the remote source
+hash. Never bind excerpts to a source with a different digest.
+
+Run `notebooks summ --packs` to process the current local chat pack manifest
+in one pass. Empty, repeated or corrupt packs stop the command before output.
+This offline operation does not publish any data.
+
+### Offline rollover planning
+
+Run `notebooks summ --rollover` with a private JSON Lines stream on stdin.
+The first record contains `notebook_id`, `title` and `source_ids` (50 distinct
+source IDs). Follow it with one record per source containing `id`, `text`,
+`sha256` (UTF-8 text digest) and a boolean `memory`. Send records in the
+desired order. The input producer must verify the notebook inventory and
+identify memory sources. The planner checks coverage and text digests,
+preserves memory separately, and groups automatic excerpts into numbered
+parts of at most 500,000 words. It reserves two slots and room for the
+next pack. Output includes private text and is always unverified until
+a separate publisher performs remote read-back. No Google requests occur.
+
+The Brave popup reads cached NotebookLM capacity only. No NotebookLM tab
+permission is requested. Gemini and AI Studio attachment metadata is counted
+under filesPending for the current import, separately from verified bytes.
+
+### Attachment labels in local publication packs
+
+The archive and outbox retain the adapter metadata for unresolved Gemini
+images and AI Studio Drive attachments. For new packs, the packer matches
+the archived message to the outbox and emits the Gemini filename or Drive
+reference instead of its internal error details. A Drive reference is not
+a verified file hash. Missing file IDs stay blank. Already bound Google
+documents remain immutable. Unknown AI Studio timestamps render as blank.

@@ -107,7 +107,19 @@ async function syncBatch({
     if (empty && (chat.messages.length || refs.length)) throw Error("Inconsistent empty chat");
     if (!empty) {
       if (!chat.messages.length) throw Error("No readable messages");
+      let metadataOnly = 0;
+      if (service === "gemini" || service === "ai_studio") {
+        const expected = service === "gemini" ? "blocked_cors_reencoded" : "blocked_drive_auth";
+        for (const message of chat.messages) {
+          if (!message.hasFile && message.fileMeta === undefined) continue;
+          if (!Array.isArray(message.fileMeta) || !message.fileMeta.length ||
+              message.fileMeta.some(f => f?.status !== expected))
+            throw Error("Unknown attachment metadata");
+          metadataOnly += message.fileMeta.length;
+        }
+      }
       const saved = await host(chat);
+      report.filesPending += metadataOnly;
       const descs = refs.map(refDescriptor);
       const verifiedIdx = new Set();
       if (refs.length && descs.every(Boolean)) {

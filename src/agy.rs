@@ -9,6 +9,13 @@ fn request(content: &str) -> Result<&str> {
     let (_, rest) = content
         .split_once("<USER_REQUEST>")
         .ok_or("user input without USER_REQUEST")?;
+    // Agy may truncate a long input before its closing tag. Keep its
+    // explicit truncation notice, but never guess at other malformed input.
+    const TRUNCATED: &str = "The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.";
+    if rest.trim_end().ends_with(TRUNCATED) && !rest.contains("<ADDITIONAL_METADATA>") {
+        eprintln!("Warning: Agy reported truncated USER_REQUEST");
+        return Ok(rest.trim());
+    }
     let (text, _) = rest
         .rsplit_once("</USER_REQUEST>")
         .ok_or("unterminated USER_REQUEST")?;
@@ -83,4 +90,12 @@ pub fn parse(id: &str, raw: &str) -> Result<Option<Conversation>> {
         title,
         messages,
     }))
+}
+
+#[test]
+fn recover_only_explicitly_truncated_input() {
+    let body = "hello\nThe output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.";
+    assert_eq!(request(&format!("<USER_REQUEST>{body}")).unwrap(), body);
+    assert!(request("<USER_REQUEST>broken").is_err());
+    assert!(request(&format!("<USER_REQUEST><ADDITIONAL_METADATA>{body}")).is_err());
 }

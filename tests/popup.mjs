@@ -69,3 +69,54 @@ test("bounded batches acknowledge only completed chats and resume without listin
   assert.deepEqual(reads, ["a", "b", "b", "c"]);
   assert.equal(lists, 1);
 });
+
+test("popup keeps the selected account across Sync, Resume and Memory and shows partial files", async () => {
+  const html = readFileSync(new URL("../extension/popup.html", import.meta.url), "utf8");
+  class Element {
+    value = "";
+    children = [];
+    add(item) { this.children.push(item); }
+    replaceChildren(...items) { this.children = items; }
+    append(...items) { this.children.push(...items); }
+    appendChild(item) { this.add(item); }
+    removeAttribute(key) { delete this[key]; }
+  }
+  const els = Object.fromEntries(Array.from(html.matchAll(/id="([^"]+)"/g), m => [m[1], new Element()]));
+  const accounts = Array.from({ length: 8 }, (_, i) => {
+    const service = i < 4 ? "claude" : "gemini";
+    const account = "account-" + (i % 4);
+    return { key: service + ":" + account, service, account, tabCount: 1, icon: service + ".png" };
+  });
+  const sent = [];
+  let update;
+  const runtime = {
+    onMessage: { addListener(fn) { update = fn; } },
+    async sendMessage(msg) {
+      if (msg.type === "refresh") return { ok: true, accounts, concurrency: 4 };
+      if (msg.type === "nblm-status") return { ok: true, sourceCount: 19, live: false };
+      sent.push(msg);
+      return { ok: true, state: { running: true, totalAccounts: 1, totals: { filesPending: 3 } } };
+    },
+  };
+  await runInNewContext(readFileSync(new URL("../extension/popup.js", import.meta.url), "utf8"), {
+    chrome: { runtime },
+    document: { getElementById: id => els[id], createElement: () => new Element() },
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(els.accounts.children.length, 9);
+  assert.match(els.nblm.textContent, /19\/50.*cached/);
+  els.accounts.value = accounts[6].key;
+  els.accounts.onchange();
+  assert.equal(els["provider-icon"].src, "gemini.png");
+  for (const name of ["sync", "resume", "memory"]) {
+    await els[name].onclick();
+    assert.equal(els.accounts.disabled, true);
+    assert.equal(sent.at(-1).selected, accounts[6].key);
+    assert.match(els.report.textContent, /metadata only 3/);
+    update({ type: "nb-state", state: { running: false, message: "Finished" } });
+    assert.equal(els.accounts.disabled, false);
+  }
+  assert.deepEqual(sent.map(s => s.type), ["start", "resume", "memory"]);
+  assert.equal(els.report.textContent, "Finished");
+});
