@@ -371,6 +371,10 @@ test("chatgpt_codex: cursor pagination, no completed filter, no token leak, Rust
     const codex = loadAdapter("chatgpt_codex.js", "chatgpt_codex", "https://chatgpt.com", [], fetchMock);
     const key = "user-1/acct-1";
     assert.equal(await codex("identify"), key);
+    assert.equal((await codex("account-info")).hasContent, true);
+    const emptyCodex = loadAdapter("chatgpt_codex.js", "chatgpt_codex", "https://chatgpt.com", [],
+      input => String(input).includes("/tasks") ? jsonResp({ items: [], cursor: null }) : fetchMock(input));
+    assert.equal((await emptyCodex("account-info")).hasContent, false);
     const ids = await codex("list", key);
     assert.deepEqual([...ids].sort(), ["task_1", "task_2", "task_arch", "task_legacy"]);
     assert.ok(!calledFilters.includes("completed"), "must never use unsupported task_filter=completed");
@@ -494,6 +498,7 @@ test("malformed schemas fail closed, duet never duplicates CLAUDE_AI, and checkp
 
     // 1. Duet must NOT include CLAUDE_AI or undefined-platform conversations.
     const resources = [`https://claude.ai/edge-api/bootstrap/${ORG_A}/app_start`];
+    let hasDuet = true;
     const duetFetch = async input => {
       const u = new URL(input.toString(), "https://claude.ai");
       if (u.pathname === `/edge-api/bootstrap/${ORG_A}/app_start`) {
@@ -503,7 +508,7 @@ test("malformed schemas fail closed, duet never duplicates CLAUDE_AI, and checkp
       }
       if (u.pathname === `/api/organizations/${ORG_A}/chat_conversations_v2`) {
         return jsonResp({
-          data: [{ uuid: CID_1, platform: "CLAUDE_AI" }, { uuid: CID_2 }, { uuid: CID_PROJ, platform: "DUET" }],
+          data: [{ uuid: CID_1, platform: "CLAUDE_AI" }, { uuid: CID_2 }, ...(hasDuet && u.searchParams.get("archived") === "true" ? [{ uuid: CID_PROJ, platform: "DUET" }] : [])],
           has_more: false,
         });
       }
@@ -511,6 +516,10 @@ test("malformed schemas fail closed, duet never duplicates CLAUDE_AI, and checkp
     };
     const duet = loadAdapter("claude_duet.js", "claude_duet", "https://claude.ai", resources, duetFetch);
     assert.deepEqual([...(await duet("list", `${ACC_A}/${ORG_A}`))], [CID_PROJ]);
+
+    assert.equal((await duet("account-info")).hasContent, true);
+    hasDuet = false;
+    assert.equal((await duet("account-info")).hasContent, false);
 
     // 2. Truncated Claude message or unknown block type must fail closed.
     const claudeBadFetch = async input => {

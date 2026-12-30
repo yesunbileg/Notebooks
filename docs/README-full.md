@@ -50,8 +50,10 @@ unpacked. Register org.yesko.notebooks.json in
 org.yesko.notebooks, type stdio, absolute release executable path, and allowed
 origin chrome-extension://oejidfnaopibkcalmohifcjeidgfangk/. Keep the manifest
 key stable. The real popup still needs live UI qualification.
-Default discovery includes Claude, Claude Duet, ChatGPT, ChatGPT Codex Web,
-Gemini and AI Studio. The experimental ChatGPT Dots adapter requires
+Default discovery includes Claude, ChatGPT, Gemini and AI Studio.
+Claude Duet appears only when an active or archived conversation explicitly
+identifies its platform as DUET or CLAUDE_DUET. Codex Web requires a listed
+task. A shared login alone does not add either service to Sync all. The experimental ChatGPT Dots adapter requires
 `includeExperimental: true` in discovery options. Availability depends
 on the live account and verified capabilities.
 All open tabs in this Brave profile are discovered, including native containers.

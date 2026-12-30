@@ -96,10 +96,8 @@ async function claude_duet(operation, expected, id) {
   );
   const key = account.uuid + "/" + org;
   if (operation === "identify") return key;
-  if (operation === "account-info") {
-    return { id: key, label: typeof account.email_address === "string" ? account.email_address : "" };
-  }
-  assert(key === expected, "Account mismatch");
+  const discovering = operation === "account-info";
+  if (!discovering) assert(key === expected, "Account mismatch");
 
   const sandbox = cid => "/api/organizations/" + org + "/conversations/" + cid + "/wiggle/";
 
@@ -155,7 +153,7 @@ async function claude_duet(operation, expected, id) {
     };
   }
 
-  if (operation === "list") {
+  if (discovering || operation === "list") {
     // Verified live: /api/organizations/{org}/chat_conversations_v2?platform=DUET returns {data, has_more, next_cursor}.
     const ids = new Map();
     function remember(cid, updated, title) {
@@ -192,7 +190,7 @@ async function claude_duet(operation, expected, id) {
             remember(c.uuid, c.updated_at, c.name);
           }
         }
-        if (!page.has_more) {
+        if ((discovering && ids.size) || !page.has_more) {
           done = true;
           break;
         }
@@ -205,8 +203,12 @@ async function claude_duet(operation, expected, id) {
         }
       }
       assert(done, "Claude Duet pagination limit exceeded");
+      if (discovering && ids.size) break;
     }
     assert((await get(boot)).account.uuid === account.uuid);
+    if (discovering) {
+      return { id: key, label: typeof account.email_address === "string" ? account.email_address : "", hasContent: ids.size > 0 };
+    }
     return [...ids.values()];
   }
 

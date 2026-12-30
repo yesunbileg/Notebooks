@@ -78,8 +78,8 @@ async function chatgpt_codex(operation, expected, id) {
   const label = typeof session.user?.email === "string" ? session.user.email : "";
 
   if (operation === "identify") return key;
-  if (operation === "account-info") return { id: key, label };
-  assert(key === expected, "Account mismatch");
+  const discovering = operation === "account-info";
+  if (!discovering) assert(key === expected, "Account mismatch");
 
   const recheckAccount = async () => {
     const r2 = await fetch("/api/auth/session", {
@@ -151,7 +151,7 @@ async function chatgpt_codex(operation, expected, id) {
     };
   }
 
-  if (operation === "list") {
+  if (discovering || operation === "list") {
     // Verified live: /backend-api/wham/tasks/list?limit=20&task_filter={current|archived|all} -> {cursor, items}
     // Note: task_filter=completed returns HTTP 400 and must not be used.
     const ids = new Set();
@@ -170,6 +170,7 @@ async function chatgpt_codex(operation, expected, id) {
           assert(item && typeof item === "object" && tid.length > 0, "Invalid Codex task list item");
           ids.add(tid);
         }
+        if (discovering && ids.size) return;
         const next = typeof page.cursor === "string" && page.cursor ? page.cursor : null;
         if (!next) {
           done = true;
@@ -185,6 +186,10 @@ async function chatgpt_codex(operation, expected, id) {
 
     for (const filter of ["current", "archived", "all"]) {
       await paginate(`/backend-api/wham/tasks/list?task_filter=${filter}`);
+      if (discovering && ids.size) {
+        await recheckAccount();
+        return { id: key, label, hasContent: true };
+      }
     }
     const codexTasks = await get("/backend-api/codex/tasks", [404]);
     if (codexTasks?.__status !== 404) {
@@ -196,6 +201,7 @@ async function chatgpt_codex(operation, expected, id) {
       }
     }
     await recheckAccount();
+    if (discovering) return { id: key, label, hasContent: ids.size > 0 };
     return [...ids];
   }
 

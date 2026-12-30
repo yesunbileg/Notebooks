@@ -286,6 +286,8 @@ async function discoverAccounts(tabs, providers, invoke, options = {}) {
       lastTab = tab;
       try {
         const info = await invoke(tab, "account-info");
+        // Shared sign-in proves identity, not that the optional service is in use.
+        if (provider.requiresContent && info?.hasContent !== true) continue;
         const account = info?.id;
         const label = typeof info?.label === "string" ? info.label : "";
         if (typeof account !== "string" || !account.length) throw Error("Unknown account");

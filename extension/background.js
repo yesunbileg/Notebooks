@@ -18,6 +18,7 @@ const PROVIDERS = {
     {
       name: "Claude Duet",
       key: "claude_duet",
+      requiresContent: true,
       func: claude_duet,
       capabilities: { memory: true, files: true, fileBytes: true },
     },
@@ -45,6 +46,7 @@ const PROVIDERS = {
     {
       name: "Codex Web",
       key: "chatgpt_codex",
+      requiresContent: true,
       func: chatgpt_codex,
       capabilities: { memory: true, files: false, fileBytes: false },
     },

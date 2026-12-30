@@ -391,9 +391,10 @@ test("background worker continues sync when popup closes and restores state on r
   const status = await ask({ type: "status" });
   assert.equal(status.ok, true);
   assert.equal(status.state.running, false);
-  assert.equal(status.state.doneAccounts, 2);
+  assert.equal(status.state.doneAccounts, 1);
+  assert.deepEqual(Object.keys(status.state.accounts), ["claude:acc-live"]);
   assert.equal(status.state.failedAccounts, 0);
-  assert.equal(storage.get("nbSyncState").doneAccounts, 2);
+  assert.equal(storage.get("nbSyncState").doneAccounts, 1);
 });
 
 test("cross-service interleaving starts Claude, Gemini, and ChatGPT concurrently in first wave", async () => {
@@ -668,10 +669,10 @@ test("manifest host permissions and background registry include all 7 services w
     scripting: {
       executeScript: async ({ target: { tabId }, func, args: [op] }) => {
         assert.equal(op, "account-info");
-        if (tabId === 1) return [{ result: { id: "u1/o1", label: "claude@test" } }];
+        if (tabId === 1) return [{ result: { id: "u1/o1", label: "claude@test", hasContent } }];
         if (tabId === 2 || tabId === 3 || tabId === 4)
           return [{ result: { id: "123456789012345678901", label: "g@test" } }];
-        if (tabId === 5) return [{ result: { id: "u2/a2", label: "oai@test" } }];
+        if (tabId === 5) return [{ result: { id: "u2/a2", label: "oai@test", hasContent } }];
         return [{ result: null }];
       },
     },
@@ -696,6 +697,7 @@ test("manifest host permissions and background registry include all 7 services w
       },
     },
   };
+  let hasContent = false;
   const imported = [];
   const ctx = {
     URL,
@@ -721,6 +723,10 @@ test("manifest host permissions and background registry include all 7 services w
   runInNewContext(src("background.js"), ctx);
   assert.ok(imported.includes("ai_studio.js"));
   const ask = msg => new Promise(resolve => listener(msg, {}, resolve));
+  const plain = await ask({ type: "refresh" });
+  assert.deepEqual(Array.from(plain.accounts, a => a.service).sort(), ["ai_studio", "chatgpt", "claude", "gemini"]);
+  assert.equal(plain.unavailable, 0);
+  hasContent = true;
   const refDefault = await ask({ type: "refresh" });
   assert.equal(refDefault.ok, true);
   assert.deepEqual(
