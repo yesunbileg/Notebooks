@@ -503,3 +503,47 @@ fn local_adapters_match_their_snapshot() {
     assert_eq!(output, fs::read_to_string(snapshot).unwrap());
     assert!(!output.contains("secret") && !output.contains("injected"));
 }
+
+#[test]
+fn verify_requires_manifests_after_generation_but_not_before() {
+    let s = Sandbox::new("manifest-loss");
+    assert!(s.run("verify").0);
+    assert_eq!(import(&s, "c", json!({}))["ok"], true);
+    assert!(s.run("build").0);
+    assert!(s.run("verify").0);
+    assert!(s.run("pack").0);
+    assert_eq!(
+        s.native(
+            json!({"version":1,"service":"claude","account":"a","op":"memory","memory":"hello"})
+        )["ok"],
+        true
+    );
+    assert!(s.run("verify").0);
+    let data = s.0.join("Memory/.data");
+    let pack = data.join("packs/manifest.json");
+    let memory = data.join("memory-manifest.json");
+    let original = fs::read(&pack).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&original).unwrap();
+    let entry = manifest["documents"][0].clone();
+    assert!(entry.is_object());
+    for docs in [json!([]), json!([entry, entry])] {
+        manifest["documents"] = docs;
+        fs::write(&pack, manifest.to_string()).unwrap();
+        assert!(!s.run("verify").0);
+    }
+    fs::write(&pack, original).unwrap();
+    fs::rename(data.join("packs"), data.join("aside")).unwrap();
+    assert!(!s.run("verify").0);
+    fs::rename(data.join("aside"), data.join("packs")).unwrap();
+    assert!(s.run("verify").0);
+    fs::remove_file(data.join("pack-manifest.sha256")).unwrap();
+    assert!(s.run("verify").0); // Legacy archives have no digest.
+    fs::remove_file(&pack).unwrap();
+    fs::remove_file(&memory).unwrap();
+    let (ok, out) = s.run("verify");
+    assert!(
+        !ok && out.contains("packs/manifest.json") && out.contains("memory-manifest.json"),
+        "{out}"
+    );
+    assert!(!pack.exists() && !memory.exists());
+}

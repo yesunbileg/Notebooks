@@ -301,7 +301,10 @@ test("background worker continues sync when popup closes and restores state on r
   let listener = null;
   const storage = new Map();
   const chrome = {
-    tabs: { query: async () => [{ id: 10, url: "https://claude.ai/c/1" }] },
+    tabs: { query: async () => [
+      { id: 10, url: "https://claude.ai/c/1" },
+      { id: 11, url: "https://gemini.google.com/app" },
+    ] },
     scripting: {
       executeScript: async ({ func, args: [op, key, id] }) => {
         const svc = func.name || "claude";
@@ -385,7 +388,10 @@ test("background worker continues sync when popup closes and restores state on r
   const ask = msg => new Promise(resolve => listener(msg, {}, resolve));
   assert.equal((await ask({type:"start", selectedKeys:[]})).ok, false);
   assert.equal((await ask({type:"start", selectedKeys:["claude:missing"]})).ok, false);
-  const started = await ask({ type: "start", selectedKeys: ["claude:acc-live"], concurrency: 4 });
+  const request = { type: "start", selectedKeys: ["claude:acc-live"], concurrency: 4 };
+  const [started, duplicate] = await Promise.all([ask(request), ask(request)]);
+  assert.equal(duplicate.ok, false);
+  assert.match(duplicate.error, /already running/);
   assert.equal(started.ok, true);
   assert.equal(started.state.running, true);
   // Simulate popup closed while worker runs, then reopened.
@@ -397,6 +403,8 @@ test("background worker continues sync when popup closes and restores state on r
   assert.deepEqual(Object.keys(status.state.accounts), ["claude:acc-live"]);
   assert.equal(status.state.failedAccounts, 0);
   assert.equal(storage.get("nbSyncState").doneAccounts, 1);
+  const cached = await ask({ type: "refresh", cached: true });
+  assert.deepEqual(Array.from(cached.accounts, a => a.key).sort(), ["claude:acc-live", "gemini:acc-live"]);
 });
 
 test("cross-service interleaving starts Claude, Gemini, and ChatGPT concurrently in first wave", async () => {

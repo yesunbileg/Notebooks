@@ -24,18 +24,25 @@ fn check(path: &Path, sha: &str) -> Option<String> {
 /// Manifest entries that name `<file>` with a `sha256`.
 fn manifest(
     path: &Path,
+    required: bool,
     list: fn(&Value) -> &Value,
     file: impl Fn(usize, &str) -> String,
     problems: &mut Vec<String>,
 ) -> Result<usize> {
     if !path.try_exists()? {
+        if required {
+            problems.push(format!("missing manifest: {}", path.display()));
+        }
         return Ok(0);
     }
     let json: Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let entries = list(&json).as_array().ok_or("invalid manifest")?;
     let dir = path.parent().ok_or("missing manifest folder")?;
     for (i, entry) in entries.iter().enumerate() {
-        let sha = entry["sha256"].as_str().ok_or("invalid manifest entry")?;
+        let sha = entry["sha256"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("invalid manifest digest")?;
         problems.extend(check(&dir.join(file(i, sha)), sha));
     }
     Ok(entries.len())
@@ -100,14 +107,32 @@ pub fn run(store: &Store) -> Result<usize> {
         attachments += 1;
     }
 
+    // Build can precede the first pack. Only packing creates the packs directory.
+    let receipt = data.join("pack-manifest.sha256");
+    let pack_path = data.join("packs/manifest.json");
+    let tracked = receipt.try_exists()?;
+    if tracked && pack_path.try_exists()? {
+        problems.extend(check(&pack_path, std::fs::read_to_string(&receipt)?.trim()));
+    }
+    let packed = tracked
+        || data.join("packs").try_exists()?
+        || db.query_row("SELECT EXISTS(SELECT 1 FROM google_doc)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
+    let has_memory = data.join("memory-1.txt").try_exists()?
+        || db.query_row("SELECT EXISTS(SELECT 1 FROM memory_revision)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
     let packs = manifest(
-        &data.join("packs/manifest.json"),
+        &pack_path,
+        packed,
         |v| &v["documents"],
         |_, sha| format!("{sha}.txt"),
         &mut problems,
     )?;
     let memory = manifest(
         &data.join("memory-manifest.json"),
+        has_memory,
         |v| v,
         |i, _| format!("memory-{}.txt", i + 1),
         &mut problems,

@@ -11,6 +11,9 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
+  display: flex;
+  flex-direction: column;
+  max-height: 600px;
   width: 400px;
   margin: 0;
   font: 13px/1.45 system-ui, sans-serif;
@@ -52,7 +55,18 @@ button:hover:enabled, #refresh:hover:enabled, select:hover:enabled { background:
 button:active:enabled { transform: translateY(1px); }
 :focus-visible { outline: 3px solid #887bff; outline-offset: 2px; }
 :disabled { cursor: default; color: var(--secondary); background: var(--soft); }
-main { padding: 0 16px 16px; }
+header, footer { flex: none; }
+main { display: flex; flex-direction: column; min-height: 0; padding: 0 16px 16px; }
+main > :not(#list) { flex: none; }
+/* Keep recovery actions visible. Only activity rows scroll in a long job. */
+body:has(#list:not(:empty)) .overview { min-height: 0; padding: 10px 16px; }
+body:has(#list:not(:empty)) .eyebrow { display: none; }
+body:has(#list:not(:empty)) h2 { margin-top: 0; }
+body:has(#list:not(:empty)) header { padding-block: 7px; }
+body:has(#list:not(:empty)) .selection { margin-top: 3px; }
+body:has(#list:not(:empty)) .actions { margin-top: 8px; }
+body:has(#list:not(:empty)) #hint { margin-bottom: 0; }
+body:has(details[open]) { max-height: none; }
 .overview {
   background: #eeecff url(landscape.svg) right top / 100% 100% no-repeat;
   color: #201e48;
@@ -67,7 +81,7 @@ p, .name { overflow-wrap: anywhere; }
 progress { appearance: none; display: block; width: 49%; height: 6px; margin-top: 9px; accent-color: var(--accent); }
 progress::-webkit-progress-bar { background: #d4cff7; border-radius: 8px; }
 progress::-webkit-progress-value { background: #5546d8; border-radius: 8px; }
-#list:not(:empty) { margin-top: 10px; max-height: 115px; overflow: auto; }
+#list:not(:empty) { min-height: 56px; margin-top: 8px; max-height: 115px; overflow: auto; }
 .acc { justify-content: space-between; padding: 8px 2px; font-size: 12px; border-bottom: 1px solid var(--line); }
 .name { min-width: 0; }
 .st { flex: none; font-weight: 600; color: var(--secondary); }

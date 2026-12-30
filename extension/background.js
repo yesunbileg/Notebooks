@@ -59,6 +59,7 @@ const NBLM_MAX_SOURCES = 50;
 const NBLM_RESERVED_SLOTS = 2;
 
 let runningPromise = null;
+let startingJob = false;
 let currentState = {
   running: false,
   mode: null,
@@ -301,11 +302,22 @@ function recomputeCounts() {
   currentState.skippedAccounts = vals.filter(a => a.status === "unsupported").length;
   currentState.failedAccounts = vals.filter(a => a.status === "error" || a.status === "cancelled").length;
 }
-async function runBackgroundJob({ mode, selected = "", selectedKeys, concurrency, includeExperimental = false }) {
-  if (runningPromise) throw Error("Sync already running");
+async function runBackgroundJob(options) {
+  // Reserve the worker before storage and discovery yield to another start.
+  if (startingJob || runningPromise) throw Error("Sync already running");
+  startingJob = true;
+  try {
+    return await startBackgroundJob(options);
+  } finally {
+    startingJob = false;
+  }
+}
+async function startBackgroundJob({ mode, selected = "", selectedKeys, concurrency, includeExperimental = false }) {
   const effectiveConcurrency = clampConcurrency(concurrency ?? (await getSavedConcurrency()));
   await chrome.storage.local.set({ [CONCURRENCY_KEY]: effectiveConcurrency });
-  const { accounts, unavailable } = await refreshDiscovery(includeExperimental);
+  const { accounts: discovered, unavailable } = await refreshDiscovery(includeExperimental);
+  // A job owns its selection. The discovery cache must retain every open account.
+  const accounts = new Map(discovered);
   // Only process the exact sources shown when the user clicked Sync.
   if (selectedKeys !== undefined) {
     if (!Array.isArray(selectedKeys) || !selectedKeys.length || selected)

@@ -129,18 +129,21 @@ pub fn run(store: &Store) -> Result<usize> {
     }
     let count = manifest.len();
     // Notebook capacity applies at publication time, never to the local archive.
+    let bytes = serde_json::to_vec_pretty(&json!({
+        "version": 1,
+        "max_sources": MAX_SOURCES,
+        "reserved_slots": RESERVED_SLOTS,
+        "usable_limit": USABLE_SOURCE_LIMIT,
+        "total_utf16": total_units,
+        "total_words": total_words,
+        "needs_rollover": count >= USABLE_SOURCE_LIMIT,
+        "documents": manifest
+    }))?;
+    write_atomic(&out.join("manifest.json"), &bytes)?;
+    // Keep the digest outside packs so verification detects loss of the directory.
     write_atomic(
-        &out.join("manifest.json"),
-        &serde_json::to_vec_pretty(&json!({
-            "version": 1,
-            "max_sources": MAX_SOURCES,
-            "reserved_slots": RESERVED_SLOTS,
-            "usable_limit": USABLE_SOURCE_LIMIT,
-            "total_utf16": total_units,
-            "total_words": total_words,
-            "needs_rollover": count >= USABLE_SOURCE_LIMIT,
-            "documents": manifest
-        }))?,
+        &dir.join("pack-manifest.sha256"),
+        sha256_hex(&bytes).as_bytes(),
     )?;
     Ok(count)
 }

@@ -10,6 +10,10 @@ Personal AI Archive & NotebookLM System. Rust CLI and browser adapters.
     target/release/notebooks status
     target/release/notebooks verify   # compares the database with every file it names
 
+Each successful `pack` saves the manifest digest in `.data/pack-manifest.sha256`.
+Keep it with the archive so read-only `verify` can detect a changed manifest
+or a missing packs directory. Older archives gain this check on the next `pack`.
+
 Archived sessions, Codex backups and recovery copies, and OpenCode backup
 databases are read too. OpenCode is read from the 2.x and 1.x databases and from
 the older `storage/` and `project/<name>/storage/` JSON files; a database wins
