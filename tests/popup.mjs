@@ -105,13 +105,26 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(els.accounts.children.length, 9);
+  assert.equal(els.action.textContent, "Sync all accounts");
+  assert.equal(els.session.disabled, true);
+  accounts[0].capabilities = { memory: false };
+  els.accounts.value = accounts[0].key;
+  els.accounts.onchange();
+  assert.equal(els.memory.disabled, true);
+  assert.match(els.hint.textContent, /Memory unavailable/);
   assert.match(els.nblm.textContent, /19\/50.*cached/);
   els.accounts.value = accounts[6].key;
   els.accounts.onchange();
   assert.equal(els["provider-icon"].src, "gemini.png");
+  assert.equal(els.action.textContent, "Sync account");
+  assert.equal(els.memory.disabled, false);
+  await els.refresh.onclick();
+  assert.equal(els.accounts.value, accounts[6].key);
   for (const name of ["sync", "resume", "memory"]) {
     await els[name].onclick();
     assert.equal(els.accounts.disabled, true);
+    assert.equal(els.actions.hidden, true);
+    assert.equal(els["background-note"].hidden, false);
     assert.equal(sent.at(-1).selected, accounts[6].key);
     assert.match(els.report.textContent, /metadata only 3/);
     update({ type: "nb-state", state: { running: false, message: "Finished" } });
@@ -119,4 +132,10 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
   }
   assert.deepEqual(sent.map(s => s.type), ["start", "resume", "memory"]);
   assert.equal(els.report.textContent, "Finished");
+  assert.equal(els.actions.hidden, false);
+  accounts.length = 0;
+  await els.refresh.onclick();
+  assert.equal(els.sync.disabled, true);
+  assert.equal(els.refresh.disabled, false);
+  assert.equal(els.status.textContent, "No accounts yet");
 });

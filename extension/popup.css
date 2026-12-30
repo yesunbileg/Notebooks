@@ -1,0 +1,108 @@
+:root {
+  --bg: #fff;
+  --ink: #202035;
+  --secondary: #606076;
+  --line: #dedee9;
+  --soft: #f7f7fc;
+  --accent: #5546d8;
+  --danger: #ad263d;
+  --success: #087253;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  width: 400px;
+  margin: 0;
+  font: 13px/1.45 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+header, .capacity, .acc, button, details label { display: flex; align-items: center; gap: 9px; }
+header { padding: 13px 16px; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 17px; letter-spacing: -.55px; }
+.logo { width: 30px; }
+svg:not(.logo) {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+button, select, input {
+  font: inherit;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: inherit;
+  border-radius: 10px;
+}
+button, select, summary { cursor: pointer; }
+button {
+  justify-content: center;
+  min-height: 38px;
+  padding: 0 12px;
+  font-weight: 600;
+}
+#refresh { margin-left: auto; padding: 8px; min-height: 34px; border-color: transparent; color: var(--secondary); }
+button:hover:enabled, #refresh:hover:enabled, select:hover:enabled { background: var(--soft); border-color: var(--line); }
+button:active:enabled { transform: translateY(1px); }
+:focus-visible { outline: 3px solid #887bff; outline-offset: 2px; }
+:disabled { cursor: default; color: var(--secondary); background: var(--soft); }
+main { padding: 0 16px 16px; }
+.overview {
+  background: #eeecff url(landscape.svg) right top / 100% 100% no-repeat;
+  color: #201e48;
+  min-height: 116px;
+  padding: 16px;
+  border-radius: 15px;
+}
+.eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: 1.35px; text-transform: uppercase; color: #534d88; }
+h2 { font-size: 22px; line-height: 1.2; letter-spacing: -.85px; margin: 7px 0 4px; max-width: 225px; }
+p, .name { overflow-wrap: anywhere; }
+#report { color: #504c73; font-size: 12px; width: 195px; white-space: pre-line; }
+progress { appearance: none; display: block; width: 49%; height: 6px; margin-top: 9px; accent-color: var(--accent); }
+progress::-webkit-progress-bar { background: #d4cff7; border-radius: 8px; }
+progress::-webkit-progress-value { background: #5546d8; border-radius: 8px; }
+#list:not(:empty) { margin-top: 10px; max-height: 115px; overflow: auto; }
+.acc { justify-content: space-between; padding: 8px 2px; font-size: 12px; border-bottom: 1px solid var(--line); }
+.name { min-width: 0; }
+.st { flex: none; font-weight: 600; color: var(--secondary); }
+.done .st { color: var(--success); }
+.error .st, .err, .cancelled .st { color: var(--danger); }
+.running .st { color: var(--accent); }
+label, summary { font-weight: 600; }
+main label { display: block; margin: 16px 0 7px; }
+.picker { position: relative; }
+.picker svg, #provider-icon { position: absolute; top: 13px; right: 12px; pointer-events: none; }
+#provider-icon { left: 12px; }
+select { appearance: none; width: 100%; height: 43px; padding: 0 38px 0 12px; text-overflow: ellipsis; }
+img:not([hidden]) + select { padding-left: 38px; }
+#hint, #session-note { color: var(--secondary); font-size: 12px; margin: 7px 0; }
+#hint:empty { display: none; }
+#background-note { margin-top: 10px; font-size: 12px; color: var(--secondary); }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 14px; }
+#sync { grid-column: 1 / -1; background: var(--accent); color: white; border: none; height: 43px; font-size: 14px; }
+#sync:hover:enabled { background: #4536c1; }
+#sync:disabled { color: var(--secondary); background: var(--soft); }
+footer { background: var(--soft); padding: 0 16px; color: var(--secondary); font-size: 12px; }
+.capacity { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.capacity svg { color: var(--accent); }
+summary { padding: 12px 0; }
+summary:hover { color: var(--ink); }
+#version { float: right; font-weight: 400; }
+details[open] { padding-bottom: 14px; }
+details label { justify-content: space-between; }
+input { width: 68px; padding: 7px; }
+#session { width: 100%; }
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #181823; --ink: #f5f5ff; --secondary: #babaca; --line: #404052;
+    --soft: #232331; --danger: #ff95ab; --success: #67dfba; --accent: #afa4ff;
+  }
+  #sync:enabled { background: #6050dc; }
+}
