@@ -82,7 +82,10 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let cookies = field(v, "cookies")?;
-        if cookies.is_empty() || cookies.len() > 65536 || cookies.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        if cookies.is_empty()
+            || cookies.len() > 65536
+            || cookies.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        {
             return Err("invalid session payload".into());
         }
         let mut child = Command::new("secret-tool")
@@ -100,7 +103,9 @@ pub fn handle(root: &Path, v: &Value) -> Result<Value> {
             .spawn()
             .map_err(|_| "secret-tool unavailable")?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(cookies.as_bytes()).map_err(|_| "secret-tool write failed")?;
+            stdin
+                .write_all(cookies.as_bytes())
+                .map_err(|_| "secret-tool write failed")?;
         }
         let status = child.wait().map_err(|_| "secret-tool wait failed")?;
         if !status.success() {

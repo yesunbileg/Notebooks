@@ -109,11 +109,9 @@ pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {
 
     let data_dir = root.join(".data");
     let mut manifest = Vec::new();
-    let mut start = 0;
-    let mut units = 0;
-    let mut words = 0;
-    let mut space = true;
-    let mut flush = |chunk: &str| -> Result<()> {
+    // Reserve space for the SHA256 marker, digest and surrounding newlines.
+    const FOOTER: usize = "\nSHA256: ".len() + 64 + 1;
+    for chunk in crate::pack::split_text(&text, 1_000_000 - FOOTER, 500_000 - 2) {
         let n = manifest.len() + 1;
         let title = if n == 1 {
             "NB Memory".to_owned()
@@ -123,23 +121,6 @@ pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {
         let hash = sha256_hex(chunk.as_bytes());
         write_atomic(&data_dir.join(format!("memory-{n}.txt")), chunk.as_bytes())?;
         manifest.push(json!({"title":title,"sha256":hash}));
-        Ok(())
-    };
-    for (i, c) in text.char_indices() {
-        let new_word = space && !c.is_whitespace();
-        if units + c.len_utf16() > 1_000_000 || (new_word && words == 500_000) {
-            flush(&text[start..i])?;
-            start = i;
-            units = 0;
-            words = 0;
-            space = true;
-        }
-        units += c.len_utf16();
-        words += usize::from(space && !c.is_whitespace());
-        space = c.is_whitespace();
-    }
-    if start < text.len() {
-        flush(&text[start..])?;
     }
 
     // Remove stale memory-N.txt files if active memory shrank.

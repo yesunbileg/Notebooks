@@ -102,7 +102,12 @@ local CLI sync run notebooks build followed by notebooks pack to assemble
 hash-checked local text in ~/Memory/.data/packs. Only manifest.json lists
 current packs. Local preparation can exceed 48 packs. The 48-source limit
 applies to each destination notebook, with two slots reserved for memory and
-compaction. Memory has a separate .data/memory-manifest.json.
+compaction. Memory has a separate `.data/memory-manifest.json`. Each
+published memory part includes a SHA-256 footer within the size limit.
+If an older local part exceeds the limit, run Memory sync again to rebuild
+the parts. The publisher stops before replacing or removing memory when
+the existing content does not match its footer. Inspect the remote copy
+for edits before retrying.
 Test with cargo test --release --locked, cargo clippy --all-targets --locked
 -- -D warnings, cargo build --release --locked, and node --test tests/*.mjs. The JavaScript integration tests exercise chunked/ranged files and 13 distinct
 accounts, duplicate tabs, signed-out tabs, account switches, identical native
@@ -173,7 +178,7 @@ source IDs). Follow it with one record per source containing `id`, `text`,
 desired order. The input producer must verify the notebook inventory and
 identify memory sources. The planner checks coverage and text digests,
 preserves memory separately, and groups automatic excerpts into numbered
-parts of at most 500,000 words. It reserves two slots and room for the
+parts of at most 500,000 words and 1,000,000 UTF-16 units each. It reserves two slots and room for the
 next pack. Output includes private text and is always unverified until
 a separate publisher performs remote read-back. No Google requests occur.
 

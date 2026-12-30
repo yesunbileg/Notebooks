@@ -13,6 +13,31 @@ pub const USABLE_SOURCE_LIMIT: usize = MAX_SOURCES - RESERVED_SLOTS;
 const UNITS: usize = 1_000_000;
 const WORDS: usize = 500_000;
 
+/// Split on character boundaries, counting a continued word in each part.
+pub(crate) fn split_text(text: &str, max_units: usize, max_words: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut units, mut words) = (0, 0, 0);
+    let mut space = true;
+    for (i, ch) in text.char_indices() {
+        if units + ch.len_utf16() > max_units
+            || (space && !ch.is_whitespace() && words == max_words)
+        {
+            parts.push(&text[start..i]);
+            start = i;
+            units = 0;
+            words = 0;
+            space = true;
+        }
+        units += ch.len_utf16();
+        words += usize::from(space && !ch.is_whitespace());
+        space = ch.is_whitespace();
+    }
+    if start < text.len() {
+        parts.push(&text[start..]);
+    }
+    parts
+}
+
 pub fn run(store: &Store) -> Result<usize> {
     let dir = store.root.join(".data");
     let out = dir.join("packs");
@@ -67,10 +92,13 @@ pub fn run(store: &Store) -> Result<usize> {
         if matches!(service.as_str(), "gemini" | "ai_studio")
             && raw.contains("\nAttachment metadata: ")
         {
-            let mut q=store.db.prepare_cached("SELECT text FROM message WHERE conversation_id=? AND part=? AND instr(text,char(10)||'Attachment metadata: ')>0")?;
+            let mut q = store.db.prepare_cached(
+                "SELECT text,count(*) FROM message WHERE conversation_id=? AND part=?
+                 AND instr(text,char(10)||'Attachment metadata: ')>0 GROUP BY text ORDER BY length(text) DESC",
+            )?;
             let mut messages = q.query([row.get::<_, i64>(3)?, row.get::<_, i64>(4)?])?;
             while let Some(m) = messages.next()? {
-                project_files(&mut raw, &service, &m.get::<_, String>(0)?)?;
+                project_files(&mut raw, &service, &m.get::<_, String>(0)?, m.get(1)?)?;
             }
         }
         let text = clean(&raw);
@@ -118,7 +146,7 @@ pub fn run(store: &Store) -> Result<usize> {
 }
 
 /// Match only complete archived messages. Never filter arbitrary lines of pasted text.
-fn project_files(body: &mut String, service: &str, message: &str) -> Result<()> {
+fn project_files(body: &mut String, service: &str, message: &str, expected: usize) -> Result<()> {
     let Some((prefix, meta)) = message.rsplit_once("\nAttachment metadata: ") else {
         return Ok(());
     };
@@ -151,17 +179,19 @@ fn project_files(body: &mut String, service: &str, message: &str) -> Result<()> 
     if display.iter().any(|s| s.chars().any(char::is_control)) {
         return Err("invalid attachment label".into());
     }
-    let mut matches = body.match_indices(message);
-    let (at, _) = matches.next().ok_or("attachment spans multiple parts")?;
-    if matches.next().is_some() {
-        return Err("ambiguous attachment placement".into());
+    // Repeated messages are valid. Refuse extra matches inside pasted text.
+    let positions: Vec<_> = body.match_indices(message).map(|(at, _)| at).collect();
+    if positions.len() != expected {
+        return Err("attachment count differs from archive".into());
     }
     let mut suffix = String::new();
     for label in display {
         suffix.push('\n');
         suffix.push_str(&label);
     }
-    body.replace_range(at + prefix.len()..at + message.len(), &suffix);
+    for at in positions.into_iter().rev() {
+        body.replace_range(at + prefix.len()..at + message.len(), &suffix);
+    }
     Ok(())
 }
 

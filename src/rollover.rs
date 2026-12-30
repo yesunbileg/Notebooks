@@ -83,23 +83,8 @@ pub fn plan(input: impl BufRead, mut output: impl Write) -> Result<()> {
     if !wanted.is_empty() || excerpts.is_empty() {
         return Err("incomplete source coverage".into());
     }
-    let mut parts = vec![];
     let base = format!("Summ of {title}");
-    let mut start = 0;
-    let mut words = 0;
-    let mut space = true;
-    for (i, ch) in excerpts.char_indices() {
-        if space && !ch.is_whitespace() {
-            if words == 500_000 {
-                parts.push(excerpts[start..i].to_owned());
-                start = i;
-                words = 0;
-            }
-            words += 1;
-        }
-        space = ch.is_whitespace();
-    }
-    parts.push(excerpts[start..].to_owned());
+    let parts = crate::pack::split_text(&excerpts, 1_000_000, 500_000);
     if parts.len() + memory.len() >= USABLE_SOURCE_LIMIT {
         return Err("no room for next pack".into());
     }
@@ -113,7 +98,7 @@ pub fn plan(input: impl BufRead, mut output: impl Write) -> Result<()> {
                 } else {
                     format!("{base} {}", i + 1)
                 },
-                s,
+                s.to_owned(),
             )
         })
         .collect();
@@ -128,6 +113,14 @@ pub fn plan(input: impl BufRead, mut output: impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn splits_long_words_on_unicode_boundaries() {
+        let text = format!("x{}", "😀".repeat(500_000));
+        let parts = crate::pack::split_text(&text, 1_000_000, 500_000);
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 1_000_000));
+        assert_eq!(parts.concat(), text);
+    }
     #[test]
     fn full_snapshot_preserves_memory_and_rejects_partial_output() {
         let ids: Vec<_> = (0..50).map(|i| i.to_string()).collect();

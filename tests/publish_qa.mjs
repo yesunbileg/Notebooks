@@ -18,7 +18,6 @@ test("notebooklm.mjs enforces strict ownership, idempotent add-doc, and summ-rol
   assert.match(nblm, /MAX_SOURCES = 50/);
   assert.match(nblm, /RESERVED_SLOTS = 2/);
   assert.match(nblm, /splitOversizedBlock/);
-  assert.match(nblm, /totalNeeded > MAX_SOURCES/);
   assert.match(nblm, /exactMatch/);
 });
 

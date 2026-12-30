@@ -223,6 +223,10 @@ test("memory pagination produces independent NB Memory parts above 1M UTF-16", (
     assert.equal(memManifest.length, 2);
     assert.equal(memManifest[0].title, "NB Memory");
     assert.equal(memManifest[1].title, "NB Memory 2");
+    for (const [i, part] of memManifest.entries()) {
+      const body = readFileSync(join(root, ".data", `memory-${i + 1}.txt`), "utf8");
+      assert.ok((body + "\nSHA256: " + part.sha256 + "\n").length <= 1_000_000);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -510,8 +514,20 @@ test("rollover reads 49 sources, automatically summarizes each, carries memory a
       notebookId: "old",
       nblmOp: "summ-rollover",
     };
+    const digest = sha256("old-0 " + "word ".repeat(1500));
+    const preview = await notebook({
+      ...options, dryRun: true, rolloverSummaries: { [digest]: "😀".repeat(500_001) },
+    });
+    assert.equal(preview.parts.length, 2);
+    assert.ok(preview.parts.every(part => part.chars <= 1_000_000));
+    assert.equal(creates, 0);
     await assert.rejects(notebook(options), /lost response/);
     assert.equal(fresh.length, 1);
+    const extra = Array.from({ length: 46 }, (_, i) => [["other-" + i], "Other " + i]);
+    fresh.push(...extra);
+    await assert.rejects(notebook(options), /no room for the next pack/);
+    assert.equal(fresh.length, 47);
+    fresh.splice(1);
     const out = await notebook(options);
     assert.deepEqual((await notebook(options)).parts, out.parts);
     assert.equal(saved.get("new-0").split("Automatic excerpts:").length, 50);
@@ -528,5 +544,69 @@ test("rollover reads 49 sources, automatically summarizes each, carries memory a
     assert.ok(saved.get("new-1").includes(mem));
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("repeated attachment messages can be packed without modifying the archived text", () => {
+  const root = mkdtempSync(join(tmpdir(), "nb-repeat-"));
+  try {
+    const { cli, send } = makeHost(root);
+    cli("setup");
+    const messages = ["a", "b"].map(id => ({
+      id, role: "user", at: 1000, text: "Same question", hasFile: true,
+      fileMeta: [{ source: "ai_studio_drive_ref", status: "blocked_drive_auth", id: "same-file" }],
+    }));
+    assert.equal(send({ service: "ai_studio", id: "repeat", title: "Repeat", messages }).new, 2);
+    cli("build");
+    cli("pack");
+    const dir = join(root, ".data/packs");
+    const [doc] = JSON.parse(readFileSync(join(dir, "manifest.json"))).documents;
+    const text = readFileSync(join(dir, doc.sha256 + ".txt"), "utf8");
+    assert.equal(text.split("Drive ID: same-file").length, 3);
+    assert.doesNotMatch(text, /blocked_drive_auth/);
+    const raw = readFileSync(join(root, ".data/outbox", doc.parts[0] + ".md"), "utf8");
+    assert.equal(raw.split("blocked_drive_auth").length, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory sync validates every existing body and inventory before deleting any source", async () => {
+  const { notebook } = await import("../notebooklm.mjs");
+  const root = mkdtempSync(join(tmpdir(), "nb-memory-guard-"));
+  try {
+    makeHost(root).cli("setup");
+    const file = join(root, ".data/memory-manifest.json");
+    writeFileSync(file, "[]");
+    let sources = [[["existing"], "NB Memory"]];
+    let body = "edited\nSHA256: " + sha256("original") + "\n";
+    const writes = [];
+    const direct = {
+      account: acct,
+      notebook: async () => ({ S06Grb: acct, SNlM0e: "test" }),
+      request: async url => {
+        const method = url.searchParams.get("rpcids");
+        let data;
+        if (method === "rLM1Ne") data = [["Old", sources, "old"]];
+        else if (method === "hizoJc") data = [null,null,null,[body]];
+        else writes.push(method);
+        return Response.json([["wrb.fr", method, JSON.stringify(data ?? [])]]);
+      },
+    };
+    const sync = () => notebook({ direct, archiveRoot: root, googleAccount: acct, notebookId: "old", nblmOp: "sync-memory" });
+    await assert.rejects(sync(), /memory source/i);
+    body = "original\nSHA256: " + sha256("original") + "\n";
+    sources.push(sources[0]);
+    await assert.rejects(sync(), /schema/);
+    sources.pop();
+    writeFileSync(file, JSON.stringify([{ title: "Other", sha256: sha256("foo") }]));
+    writeFileSync(join(root, ".data/memory-1.txt"), "foo");
+    await assert.rejects(sync(), /memory manifest/i);
+    assert.deepEqual(writes, []);
+    writeFileSync(file, "[]");
+    assert.deepEqual((await sync()).removed, ["existing"]);
+    assert.deepEqual(writes, ["tGMBJ"]);
+  } finally {
+    rmSync(root, {recursive: true, force: true});
   }
 });

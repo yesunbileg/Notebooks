@@ -13,6 +13,8 @@ export async function notebook(state) {
   const MAX_SOURCES = 50;
   const RESERVED_SLOTS = 2; // Keep room for NB Memory and compaction merge.
   const MAX_WORDS = 500_000;
+  const MAX_UNITS = 1_000_000;
+  const countWords = (s) => (s.match(/\S+/g) || []).length;
   const COMPACT_TARGET_WORDS = 450_000;
   const SUMM_PART_TARGET_WORDS = 450_000;
 
@@ -45,13 +47,16 @@ export async function notebook(state) {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       if (!Array.isArray(manifest)) throw Error("Invalid memory manifest");
       memoryParts = manifest.map((m, i) => {
-        if (!m || typeof m.title !== "string" || !m.title.trim() || !/^[a-f0-9]{64}$/.test(m.sha256 || "")) {
+        if (!m || m.title !== (i === 0 ? "NB Memory" : "NB Memory " + (i + 1)) || !/^[a-f0-9]{64}$/.test(m.sha256 || "")) {
           throw Error("Invalid memory manifest entry at index " + i);
         }
         const text = fs.readFileSync(path.join(root, ".data", `memory-${i + 1}.txt`), "utf8");
         const actual = crypto.createHash("sha256").update(text, "utf8").digest("hex");
         if (actual !== m.sha256) throw Error("Memory part hash mismatch for " + m.title);
-        return { title: m.title, sha256: m.sha256, text };
+        const payload = text + "\nSHA256: " + actual + "\n";
+        if (!text || payload.length > MAX_UNITS || countWords(payload) > MAX_WORDS)
+          throw Error("Invalid memory part size for " + m.title);
+        return { title: m.title, sha256: actual, payload };
       });
     }
   }
@@ -124,7 +129,8 @@ export async function notebook(state) {
         const nb = raw?.[0];
         if (
           !Array.isArray(nb) || !Array.isArray(nb[1]) || nb[2] !== id ||
-          nb[1].some((s) => typeof s?.[0]?.[0] !== "string" || !s[0][0])
+          nb[1].some((s) => !Array.isArray(s?.[0]) || typeof s[0][0] !== "string" || !s[0][0]) ||
+          new Set(nb[1].map(s => s[0][0])).size !== nb[1].length
         ) throw Error("Unexpected notebook schema from rLM1Ne");
         return { id, title: typeof nb?.[0] === "string" ? nb[0] : "", sources: parseSources(nb?.[1]) };
       };
@@ -165,8 +171,9 @@ export async function notebook(state) {
         }
         return false;
       };
-      const countWords = (s) => (s.trim() ? s.trim().split(/\s+/).length : 0);
-      const addTextVerified = async (nbId, partTitle, body) => {
+      const addTextVerified = async (nbId, partTitle, body, exact = false) => {
+        if (!body.trim() || body.length > MAX_UNITS || countWords(body) > MAX_WORDS)
+          throw Error("Invalid text source size");
         const added = await rpc(
           "izAoDd",
           [
@@ -178,11 +185,15 @@ export async function notebook(state) {
           "/notebook/" + nbId,
         );
         const sid = added?.[0]?.[0]?.[0]?.[0];
-        if (!sid) throw Error("add-text failed for " + partTitle);
+        if (typeof sid !== "string" || !sid) throw Error("add-text failed for " + partTitle);
         const { fullText, words } = await readSource(nbId, sid);
-        if (!verifyFullContent(body, fullText)) {
-          await rpc("tGMBJ", [[[sid]]], "/notebook/" + nbId).catch(() => {});
-          throw Error("Full content verification failed for " + partTitle + "; rolled back");
+        if (exact ? body.trimEnd() !== fullText.trimEnd() : !verifyFullContent(body, fullText)) {
+          try {
+            await rpc("tGMBJ", [[[sid]]], "/notebook/" + nbId);
+          } catch {
+            throw Error("Full content verification failed for " + partTitle + ". Rollback unconfirmed");
+          }
+          throw Error("Full content verification failed for " + partTitle + ". Rollback requested");
         }
         return { sourceId: sid, words, chars: fullText.length, sha256: await sha256(body) };
       };
@@ -192,47 +203,40 @@ export async function notebook(state) {
         const added = [],
           skipped = [],
           removed = [];
-        // A title alone is insufficient evidence for deleting an existing source.
-        for (const source of nb.sources.filter((s) => /^NB Memory( \d+)?$/.test(s.title))) {
+        // Validate the complete inventory before replacing or removing any memory.
+        const verified = new Map();
+        for (const source of nb.sources.filter(s => /^NB Memory( \d+)?$/.test(s.title))) {
           const { fullText } = await readSource(nbId, source.id);
-          if (!/SHA256:\s*[a-f0-9]{64}\s*$/.test(fullText)) {
+          const marker = /\nSHA256: ([a-f0-9]{64})\n?$/.exec(fullText);
+          if (source.docId || !marker || await sha256(fullText.slice(0, marker.index)) !== marker[1])
             throw Error("Unrecognized existing memory source");
-          }
+          verified.set(source.id, marker[1]);
         }
-        const wantedTitles = new Set(memoryParts.map((p) => p.title));
+        const wantedTitles = new Set(memoryParts.map(p => p.title));
         let currentCount = nb.sources.length;
+        const remove = async sources => {
+          if (!sources.length) return;
+          await rpc("tGMBJ", [sources.map(s => [s.id])], "/notebook/" + nbId);
+          removed.push(...sources.map(s => s.id));
+          currentCount -= sources.length;
+        };
         for (const part of memoryParts) {
-          if (countWords(part.text) + 2 > MAX_WORDS) throw Error(part.title + " exceeds 500,000 words");
-          const existing = nb.sources.filter((s) => s.title === part.title);
-          const marker = "SHA256: " + part.sha256;
-          const expectedPayload = part.text + "\n" + marker + "\n";
-          let upToDate = false;
-          for (const ex of existing) {
-            const { fullText } = await readSource(nbId, ex.id);
-            if (verifyFullContent(expectedPayload, fullText)) {
-              upToDate = true;
-              break;
-            }
-          }
-          if (upToDate) {
+          const existing = nb.sources.filter(s => s.title === part.title);
+          const expectedPayload = part.payload;
+          const current = existing.find(s => verified.get(s.id) === part.sha256);
+          if (current) {
             skipped.push(part.title);
+            // A previous upload may have succeeded before the old copy was retired.
+            await remove(existing.filter(s => s.id !== current.id));
             continue;
           }
           if (currentCount >= MAX_SOURCES) throw Error("No free slot for " + part.title);
-          const saved = await addTextVerified(nbId, part.title, expectedPayload);
+          const saved = await addTextVerified(nbId, part.title, expectedPayload, true);
           currentCount++;
           added.push({ title: part.title, sourceId: saved.sourceId, sha256: part.sha256, words: saved.words });
-          if (existing.length) {
-            await rpc("tGMBJ", [existing.map((x) => [x.id])], "/notebook/" + nbId);
-            removed.push(...existing.map((x) => x.id));
-            currentCount = Math.max(0, currentCount - existing.length);
-          }
+          await remove(existing);
         }
-        const stale = nb.sources.filter((s) => /^NB Memory( \d+)?$/.test(s.title) && !wantedTitles.has(s.title));
-        if (stale.length) {
-          await rpc("tGMBJ", [stale.map((x) => [x.id])], "/notebook/" + nbId);
-          removed.push(...stale.map((x) => x.id));
-        }
+        await remove(nb.sources.filter(s => verified.has(s.id) && !wantedTitles.has(s.title)));
         return { added, skipped, removed };
       };
 
@@ -384,7 +388,8 @@ export async function notebook(state) {
           if (item.words >= COMPACT_TARGET_WORDS) continue;
           const piece = "=== SOURCE: " + item.title + " (" + item.id + ") ===\n" + item.fullText;
           const candidateBody = mergedBody ? mergedBody + "\n\n" + piece : piece;
-          const candidateWords = countWords(candidateBody);
+          if (candidateBody.length > MAX_UNITS) continue;
+          const candidateWords = totalWords + countWords(piece);
           if (candidateWords <= COMPACT_TARGET_WORDS) {
             picked.push(item);
             mergedBody = candidateBody;
@@ -442,12 +447,12 @@ export async function notebook(state) {
               continue;
             }
             const digest = await sha256(fullText);
-            ledger.push({ id: s.id, title: s.title, docId: s.docId || "", status: "covered", words, sha256: digest });
             const reviewed = summaries[digest];
             const summary = reviewed ?? summarize(fullText, digest);
             if (typeof summary !== "string" || !summary.trim()) {
               throw Error("Invalid source summary for " + s.id);
             }
+            ledger.push({ id: s.id, title: s.title, docId: s.docId || "", status: "covered", words, sha256: digest });
             sections.push({
               id: s.id,
               title: s.title,
@@ -473,7 +478,7 @@ export async function notebook(state) {
             ledger.push({ id: s.id, title: s.title, status: "unreadable", words: 0 });
           }
         }
-        if (missing.length) {
+        if (missing.length || !sections.length) {
           return {
             account: d.S06Grb,
             ok: false,
@@ -511,80 +516,37 @@ export async function notebook(state) {
             )
             .join("\n") +
           "\n========================================\n\n";
-        const splitOversizedBlock = (block, limit) => {
-          if (countWords(block) <= limit) return [block];
-          const lines = block.split("\n");
-          const chunks = [];
-          let buf = "";
-          const pushWords = (line) => {
-            const words = line.trim().split(/\s+/).filter(Boolean);
-            for (let i = 0; i < words.length; i += limit) {
-              chunks.push(words.slice(i, i + limit).join(" "));
-            }
+        // Include the ledger and continuation labels in both size limits.
+        const splitOversizedBlock = (text) => {
+          const parts = [];
+          let start = 0, pos = 0, words = 0, space = true, prefix = "";
+          const flush = () => {
+            parts.push({
+              title: "Summ of " + oldTitle + (parts.length ? " (" + (parts.length + 1) + ")" : ""),
+              text: prefix + text.slice(start, pos),
+            });
+            prefix = "CONTINUATION: Summ of " + oldTitle + " (Part " + (parts.length + 1) + ")\n";
+            start = pos;
+            words = countWords(prefix);
+            space = true;
+            if (prefix.length >= MAX_UNITS - 1 || words >= SUMM_PART_TARGET_WORDS)
+              throw Error("Rollover title too long");
           };
-          for (const line of lines) {
-            if (countWords(line) > limit) {
-              if (buf) {
-                chunks.push(buf);
-                buf = "";
-              }
-              pushWords(line);
-              continue;
-            }
-            const next = buf ? buf + "\n" + line : line;
-            if (buf && countWords(next) > limit) {
-              chunks.push(buf);
-              buf = line;
-            } else {
-              buf = next;
-            }
+          for (const ch of text) {
+            const whitespace = /\s/.test(ch);
+            if (prefix.length + pos - start + ch.length > MAX_UNITS ||
+                (space && !whitespace && words >= SUMM_PART_TARGET_WORDS)) flush();
+            if (space && !whitespace) words++;
+            space = whitespace;
+            pos += ch.length;
           }
-          if (buf) chunks.push(buf);
-          return chunks;
+          if (pos > start) flush();
+          return parts;
         };
-        const parts = [];
-        const headerWords = countWords(ledgerHeader);
-        let cur = ledgerHeader;
-        let curWords = headerWords;
-        let partIndex = 1;
-        for (const sec of sections) {
-          const subBlocks = splitOversizedBlock(sec.block, SUMM_PART_TARGET_WORDS - 500);
-          for (const [si, sb] of subBlocks.entries()) {
-            const tagged = subBlocks.length > 1
-              ? "[SPLIT " + (si + 1) + "/" + subBlocks.length + " for " + sec.id + "]\n" + sb
-              : sb;
-            const w = countWords(tagged);
-            if (curWords > 0 && curWords + w > SUMM_PART_TARGET_WORDS) {
-              if (curWords > headerWords || partIndex > 1) {
-                parts.push({
-                  title: partIndex === 1 ? "Summ of " + oldTitle : "Summ of " + oldTitle + " (" + partIndex + ")",
-                  text: cur,
-                });
-                partIndex++;
-                cur = "CONTINUATION: Summ of " +
-                  oldTitle +
-                  " (Part " +
-                  partIndex +
-                  ")\n========================================\n\n";
-                curWords = countWords(cur);
-              }
-            }
-            if (countWords(cur + tagged + "\n") > MAX_WORDS) {
-              throw Error("Rollover part exceeds 500,000 word limit for " + sec.id);
-            }
-            cur += tagged + "\n";
-            curWords = countWords(cur);
-          }
-        }
-        if (sections.length) {
-          parts.push({
-            title: partIndex === 1 ? "Summ of " + oldTitle : "Summ of " + oldTitle + " (" + partIndex + ")",
-            text: cur,
-          });
-        }
+        const parts = splitOversizedBlock(ledgerHeader + sections.map(s => s.block + "\n").join(""));
         const totalNeeded = parts.length + (memoryParts.length || 0);
         // Leave space for the pending pack plus memory and the merge slot.
-        if (totalNeeded > MAX_SOURCES - 2 || parts.length >= MAX_SOURCES - RESERVED_SLOTS) {
+        if (totalNeeded >= MAX_SOURCES - RESERVED_SLOTS) {
           return {
             account: d.S06Grb,
             ok: false,
@@ -655,6 +617,10 @@ export async function notebook(state) {
         }
         const target = await getNb(newNbId);
         if (target.title !== "Summ of " + oldTitle) throw Error("Rollover destination title mismatch");
+        const existingTitles = new Set(target.sources.map(s => s.title));
+        const missingCount = [...parts, ...memoryParts].filter(p => !existingTitles.has(p.title)).length;
+        if (target.sources.length + missingCount >= MAX_SOURCES - RESERVED_SLOTS)
+          throw Error("Rollover destination has no room for the next pack");
         const uploadedParts = [];
         for (const p of parts) {
           const matches = target.sources.filter((source) => source.title === p.title);
