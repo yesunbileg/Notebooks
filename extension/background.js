@@ -215,9 +215,16 @@ async function getSavedConcurrency() {
     return DEFAULT_CONCURRENCY;
   }
 }
-async function refreshDiscovery(includeExperimental = false) {
+const DISCOVERY_TTL_MS = 60_000;
+let lastDiscovery = null;
+async function refreshDiscovery(includeExperimental = false, force = true) {
+  if (!force && lastDiscovery && lastDiscovery.includeExperimental === includeExperimental && Date.now() - lastDiscovery.at < DISCOVERY_TTL_MS) {
+    return lastDiscovery.result;
+  }
   const tabs = await chrome.tabs.query({ url: Object.keys(PROVIDERS).map(h => "https://" + h + "/*") });
-  return discoverAccounts(tabs, PROVIDERS, invokeTab, { includeExperimental });
+  const result = await discoverAccounts(tabs, PROVIDERS, invokeTab, { includeExperimental });
+  lastDiscovery = { at: Date.now(), includeExperimental, result };
+  return result;
 }
 async function hydrateState() {
   if (!currentState.running && !Object.keys(currentState.accounts || {}).length) {
@@ -394,7 +401,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg.type === "refresh") {
       await hydrateState();
-      const { accounts, unavailable } = await refreshDiscovery(msg.includeExperimental === true);
+      const { accounts, unavailable } = await refreshDiscovery(msg.includeExperimental === true, msg.cached !== true);
       sendResponse({
         ok: true,
         accounts: serializeDiscovered(accounts),
@@ -407,7 +414,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "capture-session") {
       try {
         if (!chrome.cookies?.getAll) throw Error("Reload extension to enable cookies permission");
-        const disc = await refreshDiscovery(false);
+        const disc = await refreshDiscovery(false, false);
         const listAcc = disc.accounts instanceof Map
           ? [...disc.accounts.entries()].map(([key, v]) => ({ key, ...v }))
           : Array.isArray(disc.accounts)
