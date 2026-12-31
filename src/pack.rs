@@ -38,6 +38,25 @@ pub(crate) fn split_text(text: &str, max_units: usize, max_words: usize) -> Vec<
     parts
 }
 
+fn part_text(store: &Store, row: &rusqlite::Row<'_>, id: &str, hash: &str) -> Result<String> {
+    let dir = store.root.join(".data");
+    let mut raw = fs_check(&dir.join("outbox").join(format!("{id}.md")), hash)?;
+    let service: String = row.get(2)?;
+    if matches!(service.as_str(), "gemini" | "ai_studio") && raw.contains("\nAttachment metadata: ")
+    {
+        let mut q = store.db.prepare_cached(
+                "SELECT text,count(*) FROM message WHERE conversation_id=? AND part=?
+                 AND instr(text,char(10)||'Attachment metadata: ')>0 GROUP BY text ORDER BY length(text) DESC",
+            )?;
+        let mut messages = q.query([row.get::<_, i64>(3)?, row.get::<_, i64>(4)?])?;
+        while let Some(m) = messages.next()? {
+            project_files(&mut raw, &service, &m.get::<_, String>(0)?, m.get(1)?)?;
+        }
+    }
+    let text = clean(&raw);
+    Ok(text)
+}
+
 pub fn run(store: &Store) -> Result<usize> {
     let dir = store.root.join(".data");
     let out = dir.join("packs");
@@ -87,21 +106,7 @@ pub fn run(store: &Store) -> Result<usize> {
         if frozen.contains(&id) {
             continue;
         }
-        let mut raw = fs_check(&dir.join("outbox").join(format!("{id}.md")), &hash)?;
-        let service: String = row.get(2)?;
-        if matches!(service.as_str(), "gemini" | "ai_studio")
-            && raw.contains("\nAttachment metadata: ")
-        {
-            let mut q = store.db.prepare_cached(
-                "SELECT text,count(*) FROM message WHERE conversation_id=? AND part=?
-                 AND instr(text,char(10)||'Attachment metadata: ')>0 GROUP BY text ORDER BY length(text) DESC",
-            )?;
-            let mut messages = q.query([row.get::<_, i64>(3)?, row.get::<_, i64>(4)?])?;
-            while let Some(m) = messages.next()? {
-                project_files(&mut raw, &service, &m.get::<_, String>(0)?, m.get(1)?)?;
-            }
-        }
-        let text = clean(&raw);
+        let text = part_text(store, row, &id, &hash)?;
         let u = text.encode_utf16().count();
         let words = text.split_whitespace().count();
         if u > UNITS || words > WORDS {
@@ -399,4 +404,80 @@ mod tests {
         assert_eq!(run(&s).unwrap(), 2);
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+/// Local dry run. No remote state is inferred from a plan.
+pub fn notes_plan(store: &Store) -> Result<()> {
+    let mut q=store.db.prepare("SELECT p.file_id,p.sha256,c.service,c.id,p.number,c.account,c.native_id FROM part p JOIN conversation c ON c.id=p.conversation_id ORDER BY c.id,p.number")?;
+    let mut rows = q.query([])?;
+    let mut chat = String::new();
+    let mut key = String::new();
+    let mut notes = Vec::new();
+    let mut sources = Vec::new();
+    let mut merged = String::new();
+    let mut words = 0;
+    let mut chats = 0;
+    let mut flush = |key: &str, chat: &str| {
+        if chat.is_empty() {
+            return;
+        }
+        chats += 1;
+        for (i, t) in split_text(chat, 499_999, usize::MAX).iter().enumerate() {
+            if notes.len() < 500 {
+                notes.push(json!({"chat":key,"part":i+1,"sha256":sha256_hex(t.as_bytes()),"utf16":t.encode_utf16().count()}));
+            } else {
+                for piece in split_text(t, usize::MAX, 490_000) {
+                    let n = piece.split_whitespace().count();
+                    if words + n > 490_000 {
+                        sources.push(json!({"sha256":sha256_hex(merged.as_bytes()),"words":words}));
+                        merged.clear();
+                        words = 0;
+                    }
+                    if !merged.is_empty() {
+                        merged.push_str("\n\n");
+                    }
+                    merged.push_str(piece);
+                    words += n;
+                }
+            }
+        }
+    };
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let hash: String = row.get(1)?;
+        if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || !hash.starts_with(&id) {
+            return Err("invalid part identity".into());
+        }
+        let k = sha256_hex(&serde_json::to_vec(&(
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        ))?);
+        if k != key {
+            flush(&key, &chat);
+            chat.clear();
+            key = k;
+        }
+        if !chat.is_empty() {
+            chat.push_str("\n\n");
+        }
+        chat.push_str(&part_text(store, row, &id, &hash)?);
+    }
+    flush(&key, &chat);
+    if !merged.is_empty() {
+        sources.push(json!({"sha256":sha256_hex(merged.as_bytes()),"words":words}));
+    }
+    println!(
+        "{}",
+        json!({"dry_run":true,"chats":chats,"notes":notes,"sources":sources,"overflow":sources.len()>50})
+    );
+    Ok(())
+}
+#[test]
+fn strict_note_boundary() {
+    let s = "a".repeat(499998) + "😀";
+    let parts = split_text(&s, 499999, usize::MAX);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts.concat(), s);
+    assert_eq!(split_text(&"a".repeat(499999), 499999, usize::MAX).len(), 1);
 }

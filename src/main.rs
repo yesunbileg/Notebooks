@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use store::Store;
 
 const USAGE: &str =
-    "usage: notebooks <setup|sync|build|status|verify|pack|summ [--packs|--rollover]>";
+    "usage: notebooks <setup|sync|build|notes-plan|status|verify|pack|summ [--packs|--rollover]>";
 
 fn root() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("NOTEBOOKS_HOME").filter(|v| !v.is_empty()) {
@@ -68,6 +68,7 @@ fn run() -> Result<ExitCode> {
             }
         }
         "build" => println!("Built: {}", build::run(&mut Store::open(&root)?)?),
+        "notes-plan" => pack::notes_plan(&Store::open(&root)?)?,
         "pack" => println!(
             "Prepared: {} local documents",
             pack::run(&Store::open(&root)?)?
