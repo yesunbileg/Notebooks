@@ -213,12 +213,14 @@ pub fn render(
         let mut label = String::new();
         write!(label, "\n[{}] {}", stamp(m.at_ms), m.role)?;
         if m.role == "AI" {
-            write!(
-                label,
-                " (Model: {}, Effort: {})",
-                m.model.unwrap_or_default(),
-                m.effort.unwrap_or_default()
-            )?;
+            let model = m.model.as_deref().map(str::trim).unwrap_or("");
+            let effort = m.effort.as_deref().map(str::trim).unwrap_or("");
+            match (model.is_empty(), effort.is_empty()) {
+                (false, false) => write!(label, " (Model: {model}, Effort: {effort})")?,
+                (false, true) => write!(label, " (Model: {model})")?,
+                (true, false) => write!(label, " (Effort: {effort})")?,
+                (true, true) => {}
+            }
         }
         if let Some(parent) = forks.get(&m.native_id) {
             write!(label, " [Branch {} from {parent}]", m.native_id)?;
