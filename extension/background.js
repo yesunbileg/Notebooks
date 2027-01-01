@@ -497,8 +497,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           email = g?.email || (g?.label?.includes("@") ? g.label : "") || "";
         }
         if (!account || !email) throw Error("Could not read Google account or email from tab");
-        const all = await chrome.cookies.getAll({ domain: "google.com", name: "oauth_token" });
-        const tok = all.find(c => c.value)?.value;
+        const stores = (await chrome.cookies.getAllCookieStores?.()) || [{ id: undefined }];
+        let tok = "";
+        for (const st of stores) {
+          const opts = st?.id ? { storeId: st.id, name: "oauth_token" } : { name: "oauth_token" };
+          const list = await chrome.cookies.getAll(opts).catch(() => []);
+          const hit = list.find(c => c.value);
+          if (hit) { tok = hit.value; break; }
+        }
+        if (!tok) {
+          const direct = await chrome.cookies.get({ url: "https://accounts.google.com/", name: "oauth_token" }).catch(() => null);
+          if (direct?.value) tok = direct.value;
+        }
         if (!tok) throw Error("oauth_token not found — open accounts.google.com/EmbeddedSetup, sign in, click I agree, then try again");
         const res = await sendNative({
           version: 1,
