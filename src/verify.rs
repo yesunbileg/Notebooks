@@ -107,29 +107,10 @@ pub fn run(store: &Store) -> Result<usize> {
         attachments += 1;
     }
 
-    // Build can precede the first pack. Only packing creates the packs directory.
-    let receipt = data.join("pack-manifest.sha256");
-    let pack_path = data.join("packs/manifest.json");
-    let tracked = receipt.try_exists()?;
-    if tracked && pack_path.try_exists()? {
-        problems.extend(check(&pack_path, std::fs::read_to_string(&receipt)?.trim()));
-    }
-    let packed = tracked
-        || data.join("packs").try_exists()?
-        || db.query_row("SELECT EXISTS(SELECT 1 FROM google_doc)", [], |r| {
-            r.get::<_, bool>(0)
-        })?;
     let has_memory = data.join("memory-1.txt").try_exists()?
         || db.query_row("SELECT EXISTS(SELECT 1 FROM memory_revision)", [], |r| {
             r.get::<_, bool>(0)
         })?;
-    let packs = manifest(
-        &pack_path,
-        packed,
-        |v| &v["documents"],
-        |_, sha| format!("{sha}.txt"),
-        &mut problems,
-    )?;
     let memory = manifest(
         &data.join("memory-manifest.json"),
         has_memory,
@@ -142,7 +123,7 @@ pub fn run(store: &Store) -> Result<usize> {
         eprintln!("Problem: {problem}");
     }
     println!(
-        "Checked: {messages} messages, {parts} parts, {attachments} files, {packs} packs, {memory} memory parts. Problems: {}",
+        "Checked: {messages} messages, {parts} parts, {attachments} files, {memory} memory parts. Problems: {}",
         problems.len()
     );
     Ok(problems.len())

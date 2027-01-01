@@ -54,29 +54,6 @@ pub(crate) fn extract(text: &str) -> String {
     out
 }
 
-pub fn packs(dir: &std::path::Path, mut output: impl Write) -> Result<()> {
-    let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json"))?)?;
-    let docs = manifest["documents"]
-        .as_array()
-        .filter(|d| !d.is_empty())
-        .ok_or("no pack documents")?;
-    let mut summaries = serde_json::Map::new();
-    for doc in docs {
-        let sha = doc["sha256"]
-            .as_str()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("invalid pack digest")?;
-        let text = crate::pack::fs_check(&dir.join(format!("{sha}.txt")), sha)?;
-        if text.trim().is_empty() || summaries.contains_key(sha) {
-            return Err("empty or duplicate pack".into());
-        }
-        summaries.insert(sha.to_owned(), Value::String(extract(&text)));
-    }
-    serde_json::to_writer(&mut output, &summaries)?;
-    writeln!(output)?;
-    Ok(())
-}
-
 // One input per line allows a full notebook to be processed one source at a time.
 pub fn run(input: impl BufRead, mut output: impl Write) -> Result<()> {
     let mut summaries = serde_json::Map::new();

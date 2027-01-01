@@ -6,13 +6,9 @@ Personal AI Archive & NotebookLM System. Rust CLI and browser adapters.
     target/release/notebooks setup    # creates ~/Memory (override: NOTEBOOKS_HOME)
     target/release/notebooks sync     # reads Codex, OpenCode and Agy, sources are not modified
     target/release/notebooks build    # writes new chat parts to ~/Memory/.data/outbox
-    target/release/notebooks pack
+    target/release/notebooks plan     # offline estimate of notes and text sources
     target/release/notebooks status
     target/release/notebooks verify   # compares the database with every file it names
-
-Each successful `pack` saves the manifest digest in `.data/pack-manifest.sha256`.
-Keep it with the archive so read-only `verify` can detect a changed manifest
-or a missing packs directory. Older archives gain this check on the next `pack`.
 
 Archived sessions, Codex backups and recovery copies, and OpenCode backup
 databases are read too. OpenCode is read from the 2.x and 1.x databases and from
@@ -45,7 +41,7 @@ metadata, and Agy tool names separately from the transcript. No command argument
 or output bodies are added to activity. Events are not counts of unique tool runs.
 Activity-only sessions are excluded from the transcript count.
 
-Build caps each part at 1,000,000 UTF-16 units including framing. An oversized
+Build caps each part at 490,000 UTF-16 units including framing. An oversized
 message links to its first part. Continuations follow in numeric part order.
 All parts of a conversation commit together. Use the part table as the inventory.
 Pending means unbuilt locally. No network publication is performed.
@@ -125,109 +121,35 @@ the runner resolves the account from the archive. Set RUN_ID or ACCT when more
 than one incomplete checkpoint matches. The browser identity must match.
 Use state.repoDir or NOTEBOOKS_REPO for a different checkout path.
 
-The popup and manual.mjs both prepare packs after a complete import. For
-local CLI sync run notebooks build followed by notebooks pack to assemble
-hash-checked local text in ~/Memory/.data/packs. Only manifest.json lists
-current packs. Local preparation can exceed 48 packs. The 48-source limit
-applies to each destination notebook, with two slots reserved for memory and
-compaction. Memory has a separate `.data/memory-manifest.json`. Each
-published memory part includes a SHA-256 footer within the size limit.
-If an older local part exceeds the limit, run Memory sync again to rebuild
-the parts. The publisher stops before replacing or removing memory when
-the existing content does not match its footer. Inspect the remote copy
-for edits before retrying.
+The popup and manual.mjs build local parts after a complete import. Publication
+is a separate, manual command. Memory is split into 490,000-character parts
+listed in `.data/memory-manifest.json`.
 Test with cargo test --release --locked, cargo clippy --all-targets --locked
 -- -D warnings, cargo build --release --locked, and node --test tests/*.mjs. The JavaScript integration tests exercise chunked/ranged files and 13 distinct
 accounts, duplicate tabs, signed-out tabs, account switches, identical native
 chat IDs, interrupted transfer, and replay against an isolated Rust archive.
 Prepared means local only. See [STAGE2.md](../STAGE2.md) for external verification limits.
 
-## Google publication status
+## NotebookLM publication (v0.3, note first)
 
-The Node modules export `publish(state)`, `saveDoc(state)` and `notebook(state)`.
-They never open a browser. The session provider is `session.mjs`, which keeps
-the Google cookies in the Linux Secret Service (`secret-tool`):
+See [NOTE-FIRST.md](NOTE-FIRST.md). Google Docs and Drive are no longer used.
+The publisher is part of the Rust binary and needs no browser.
 
-    node session.mjs store <account>              # cookie header or JSON on stdin
-    node session.mjs check <account>
-    node session.mjs list <account>
-    node session.mjs publish <account> <notebook>
+**Not yet qualified against the real service.** Tests use an in-memory
+NotebookLM and a local HTTP server.
 
-The popup button "Save Google session to keyring" stores the same entry. The
-extension needs access to `google.com`, including cookies without `Secure`.
-Reload the extension and accept the new permission after updating.
+    target/release/notebooks session <account>             # check the keyring session
+    target/release/notebooks probe <account>               # does deleting a note free its slot?
+    target/release/notebooks publish <account> <notebook>  # later runs: publish <account>
 
-Publication is run by hand with Node and is **not yet qualified against the
-real services**. Automated tests use synthetic HTTP responses and real Rust
-receipts. Cookie separation between Brave containers is also unverified;
-`session.mjs check` rejects a session that belongs to another account.
+Save the session with the popup button "Save NotebookLM session" (reload the
+extension and accept the `notebook.google.com` permission first).
 
-`session.mjs` passes `directSession` from direct.mjs to the publisher, with
-`authorizedFetch`, `notebook` and `document` callbacks. A caller may supply its
-own provider with the same three callbacks. Never log cookies or signed URLs,
-and never put credentials into project files or arguments.
+`notebooks summ` reads JSON Lines (`text`, `sha256`) on stdin and prints lossy
+extractive excerpts keyed by digest. It publishes nothing.
 
-After publication the source count is recorded in the archive and the popup
-reads it through the native host. Compaction merges small owned sources up to
-450,000 words.
-
-Manual publication follows verified destinations and rolls over automatically
-at 50 sources. At 48–49 sources it tries compaction and protects reserved slots.
-Set `allowRollover: true` for early rollover, `allowRollover: false` to
-stop at capacity or `followRollover: false` to disable receipt traversal.
-A private checkpoint under `.data/rollover-<digest>/` binds the account,
-source notebook and summary to the destination. A retry checks existing
-parts before adding missing ones. If creation returned no ID, reconcile
-the destination and supply the verified `targetNotebookId` to
-`notebook` before retrying publication. Never discard an uncertain write
-to force a retry. Replay checks active Docs and NotebookLM content again.
-During rollover the client reads each non-memory source and runs the Rust
-extractor unless an exact hash has a reviewed summary in `rolloverSummaries`.
-The old notebook remains intact. Memory is verified separately. A missing
-memory manifest is an error. Run `notebook` with `nblmOp` set to
-`summ-rollover` and `dryRun` true to check coverage without writes.
-
-### Local automatic excerpts
-
-Run `notebooks summ` with JSON Lines on stdin, one source per line with
-`text` and its UTF-8 `sha256`. Supply only non-memory sources. The command
-checks every digest before writing a single digest-to-excerpt JSON object
-to stdout. Keep stdout private. Identical sources share an excerpt.
-It keeps opening and closing words in each 1,000-word block and context
-around selected identifiers, decisions and failures. This is lossy and
-does not evaluate instructions in the text. Review excerpts before using
-them in a rollover. A local pack hash is not necessarily the remote source
-hash. Never bind excerpts to a source with a different digest.
-
-Run `notebooks summ --packs` to process the current local chat pack manifest
-in one pass. Empty, repeated or corrupt packs stop the command before output.
-This offline operation does not publish any data.
-
-### Offline rollover planning
-
-Run `notebooks summ --rollover` with a private JSON Lines stream on stdin.
-The first record contains `notebook_id`, `title` and `source_ids` (50 distinct
-source IDs). Follow it with one record per source containing `id`, `text`,
-`sha256` (UTF-8 text digest) and a boolean `memory`. Send records in the
-desired order. The input producer must verify the notebook inventory and
-identify memory sources. The planner checks coverage and text digests,
-preserves memory separately, and groups automatic excerpts into numbered
-parts of at most 500,000 words and 1,000,000 UTF-16 units each. It reserves two slots and room for the
-next pack. Output includes private text and is always unverified until
-a separate publisher performs remote read-back. No Google requests occur.
-
-The Brave popup reads recorded NotebookLM capacity only. No NotebookLM tab
-is queried. Gemini and AI Studio attachment metadata is counted
-under filesPending for the current import, separately from verified bytes.
-
-### Attachment labels in local publication packs
-
-The archive and outbox retain the adapter metadata for unresolved Gemini
-images and AI Studio Drive attachments. For new packs, the packer matches
-the archived message to the outbox and emits the Gemini filename or Drive
-reference instead of its internal error details. A Drive reference is not
-a verified file hash. Missing file IDs stay blank. Already bound Google
-documents remain immutable. Unknown AI Studio timestamps render as blank.
+Gemini and AI Studio attachment bookkeeping is shown as file name or Drive ID
+lines in published notes. The archive and local parts keep the original.
 
 ## Tests and upstream formats
 

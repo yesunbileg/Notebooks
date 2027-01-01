@@ -172,11 +172,6 @@ test("ai_studio adapter lists with pagination, reads chunks/fileMeta, fails clos
     assert.equal(first.empty, 1);
     assert.equal(first.filesPending, 1);
     assert.equal(first.filesVerified, 0);
-    const packDir = path.join(home, ".data/packs");
-    const manifest = JSON.parse(fs.readFileSync(path.join(packDir, "manifest.json"), "utf8"));
-    const prepared = manifest.documents.map(doc => fs.readFileSync(path.join(packDir, doc.sha256 + ".txt"), "utf8")).join("");
-    assert.doesNotMatch(prepared, /Attachment metadata: |blocked_cors_reencoded|blocked_drive_auth/);
-    assert.match(prepared, /driveImgId1/);
 
     const replay = await syncCtx.syncBatch({
       service: "ai_studio",

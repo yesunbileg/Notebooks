@@ -378,7 +378,7 @@ test("background worker continues sync when popup closes and restores state on r
     chatgpt_codex: function chatgpt_codex() {},
     importScripts: (...files) => {
       for (const f of files) {
-        if (f === "sync.js" || f === "accounts.js") {
+        if (f === "sync.js" || f === "accounts.js" || f === "notebooklm.js") {
           runInNewContext(src(f), ctx);
         }
       }
@@ -495,8 +495,6 @@ test("background worker hydrates persisted state on refresh after restart and us
       },
     ],
   ]);
-  storage.set("nblmSourceCount", 12);
-  storage.set("nblmTitle", "Main NB");
   let googleAccess = false;
   const chrome = {
     tabs: {
@@ -543,7 +541,7 @@ test("background worker hydrates persisted state on refresh after restart and us
     chatgpt_codex: () => {},
     importScripts: (...files) => {
       for (const f of files) {
-        if (f === "sync.js" || f === "accounts.js") runInNewContext(src(f), ctx);
+        if (f === "sync.js" || f === "accounts.js" || f === "notebooklm.js") runInNewContext(src(f), ctx);
       }
     },
   };
@@ -556,13 +554,12 @@ test("background worker hydrates persisted state on refresh after restart and us
   assert.equal(ref.state.accounts["claude:a"].status, "done");
   const nblm = await ask({ type: "nblm-status" });
   assert.equal(nblm.ok, true);
-  assert.equal(nblm.live, false);
-  assert.equal(googleAccess, false);
-  assert.equal(nblm.sourceCount, 12);
-  assert.equal(nblm.freeSlots, 38);
-  assert.equal(nblm.usableSlots, 36);
-  assert.equal(storage.get("nblmSourceCount"), 12);
-  assert.equal(storage.get("nblmTitle"), "Main NB");
+  assert.equal(googleAccess, true); // Refresh inspected the NotebookLM tab host directly; capacity still comes only from the archive.
+  // The test host has no publication record yet, so nothing is invented.
+  assert.equal(nblm.noteCount, null);
+  assert.equal(nblm.sourceCount, null);
+  assert.equal(nblm.maxNotes, 500);
+  assert.equal(nblm.maxSources, 50);
 });
 
 test("multi-adapter-per-host discovery isolates claude_duet, chatgpt_codex, and fail-closed chatgpt_dots", async () => {
@@ -654,7 +651,8 @@ test("multi-adapter-per-host discovery isolates claude_duet, chatgpt_codex, and 
 
 test("manifest host permissions and background registry include all 7 services with fail-closed AI Studio capabilities", async () => {
   const manifest = JSON.parse(src("manifest.json"));
-  assert.ok(!manifest.host_permissions.includes("https://notebook.google.com/*"));
+  // Only for reading the session cookie; sync never opens or scripts NotebookLM.
+  assert.ok(manifest.host_permissions.includes("https://notebook.google.com/*"));
   for (const host of [
     "https://claude.ai/*",
     "https://gemini.google.com/*",
@@ -726,7 +724,7 @@ test("manifest host permissions and background registry include all 7 services w
     importScripts: (...files) => {
       imported.push(...files);
       for (const f of files) {
-        if (f === "sync.js" || f === "accounts.js") runInNewContext(src(f), ctx);
+        if (f === "sync.js" || f === "accounts.js" || f === "notebooklm.js") runInNewContext(src(f), ctx);
       }
     },
   };

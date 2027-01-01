@@ -1,0 +1,608 @@
+//! NotebookLM private web API over plain HTTPS. No browser is involved.
+//!
+//! Notebook and source RPCs were observed in the web client by this project. Note RPC
+//! shapes (CYK0Xb, cFji9, cYAfTb, AH0mwd) follow teng-lin/notebooklm-py (MIT) and are
+//! not yet confirmed on this account: `notebooks probe` does that.
+use crate::{
+    model::Result,
+    session::{self, Jar},
+};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const ORIGIN: &str = "https://notebook.google.com";
+const ROTATE_URL: &str = "https://accounts.google.com/RotateCookies";
+const ROTATE_INTERVAL: Duration = Duration::from_secs(480);
+const RPC_PATH: &str = "/_/LabsTailwindUi/data/batchexecute";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+/// A full inventory of 500 large notes is far above the HTTP client's default limit.
+const MAX_BODY: u64 = 2 << 30;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Inventory {
+    pub live: Vec<Note>,
+    /// Soft-deleted rows the server still returns as `[id, null, 2]`.
+    pub deleted: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct Notebook {
+    pub title: String,
+    /// `(source id, title)`
+    pub sources: Vec<(String, String)>,
+}
+
+pub trait Remote {
+    fn notes(&mut self, notebook: &str) -> Result<Inventory>;
+    fn create_note(&mut self, notebook: &str) -> Result<String>;
+    fn update_note(&mut self, notebook: &str, id: &str, title: &str, content: &str) -> Result<()>;
+    fn delete_notes(&mut self, notebook: &str, ids: &[String]) -> Result<()>;
+    fn notebook(&mut self, notebook: &str) -> Result<Notebook>;
+    fn add_text(&mut self, notebook: &str, title: &str, body: &str) -> Result<String>;
+    fn source_text(&mut self, notebook: &str, source: &str) -> Result<String>;
+    fn delete_source(&mut self, notebook: &str, source: &str) -> Result<()>;
+    /// `(notebook id, title)`
+    fn notebooks(&mut self) -> Result<Vec<(String, String)>>;
+    fn create_notebook(&mut self, title: &str) -> Result<String>;
+    fn delete_notebook(&mut self, notebook: &str) -> Result<()>;
+}
+
+#[derive(Debug)]
+pub struct Tokens {
+    at: String,
+    build: String,
+    session: String,
+}
+
+fn json_string_field(html: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(at) = html[from..].find(&needle) {
+        from += at + needle.len();
+        let Some(rest) = html[from..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('"') {
+            continue;
+        }
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        if let Some(Ok(value)) = values.next() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Reads the request tokens and refuses a page that belongs to another account.
+pub fn parse_bootstrap(html: &str, account: &str) -> Result<Tokens> {
+    let scope = html.find("WIZ_global_data").map_or(html, |at| &html[at..]);
+    let id = json_string_field(scope, "S06Grb");
+    if id.is_none() || id != json_string_field(scope, "W3Yyqf") {
+        return Err("NotebookLM session invalid or account unreadable".into());
+    }
+    if id.as_deref() != Some(account) {
+        return Err("NotebookLM account mismatch".into());
+    }
+    let token = |key| json_string_field(scope, key).ok_or("NotebookLM page tokens missing");
+    Ok(Tokens {
+        at: token("SNlM0e")?,
+        build: token("cfb2h")?,
+        session: token("FdrFJe")?,
+    })
+}
+
+/// Returns the payload of one `wrb.fr` frame. A rejected call is an error, never empty data.
+pub fn parse_response(text: &str, method: &str) -> Result<Value> {
+    for line in text.lines().filter(|l| l.starts_with("[[")) {
+        let frames: Vec<Value> = serde_json::from_str(line)?;
+        for frame in frames {
+            if frame[1] != method {
+                continue;
+            }
+            if frame[0] == "er" {
+                return Err(format!("{method} rejected by NotebookLM").into());
+            }
+            if frame[0] != "wrb.fr" {
+                continue;
+            }
+            if let Some(payload) = frame[2].as_str() {
+                return Ok(serde_json::from_str(payload)?);
+            }
+            if !frame[5].is_null() {
+                let code = frame[5][0].clone();
+                let detail = if frame[5].as_array().is_some_and(|a| a.len() > 1) {
+                    format!(" detail={}", frame[5])
+                } else {
+                    String::new()
+                };
+                return Err(format!("{method} rejected by NotebookLM (status {code}){detail}").into());
+            }
+            return Ok(Value::Null);
+        }
+    }
+    Err(format!("{method}: unrecognized NotebookLM response").into())
+}
+
+pub fn parse_notes(raw: &Value) -> Result<Inventory> {
+    let unknown = || "unrecognized note list from NotebookLM";
+    let mut out = Inventory::default();
+    let rows = match raw {
+        Value::Null => return Ok(out),
+        Value::Array(top) => match top.first() {
+            None | Some(Value::Null) => return Ok(out),
+            Some(Value::Array(rows)) => rows,
+            Some(_) => return Err(unknown().into()),
+        },
+        _ => return Err(unknown().into()),
+    };
+    for row in rows {
+        // Current rows are `[id, body]`; some arrive wrapped as `[null, body]`.
+        let id = row[0]
+            .as_str()
+            .or_else(|| row[1][0].as_str())
+            .ok_or_else(unknown)?
+            .to_owned();
+        let body = &row[1];
+        if body.is_null() && row[2] == 2 {
+            out.deleted.push(id);
+        } else if let Some(content) = body.as_str() {
+            out.live.push(Note {
+                id,
+                title: String::new(),
+                content: content.to_owned(),
+            });
+        } else {
+            out.live.push(Note {
+                id,
+                title: body[4].as_str().unwrap_or_default().to_owned(),
+                content: body[1].as_str().ok_or_else(unknown)?.to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_notebook(raw: &Value, id: &str) -> Result<Notebook> {
+    let unknown = || "unrecognized notebook from NotebookLM";
+    let nb = &raw[0];
+    if nb[2] != id {
+        return Err(unknown().into());
+    }
+    let mut sources = Vec::new();
+    for source in nb[1].as_array().ok_or_else(unknown)? {
+        sources.push((
+            source[0][0].as_str().ok_or_else(unknown)?.to_owned(),
+            source[1].as_str().unwrap_or_default().to_owned(),
+        ));
+    }
+    Ok(Notebook {
+        title: nb[0].as_str().unwrap_or_default().to_owned(),
+        sources,
+    })
+}
+
+fn collect_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_text(v, out)),
+        _ => {}
+    }
+}
+
+pub struct Direct {
+    agent: ureq::Agent,
+    origin: String,
+    account: String,
+    jar: Jar,
+    tokens: Option<Tokens>,
+    request: u64,
+    /// Cookie rotations are persisted only after a successful, parsed RPC response.
+    verified_rpc: bool,
+    last_rotate: Instant,
+}
+
+impl Direct {
+    pub fn connect(account: &str) -> Result<Self> {
+        let mut direct = Self::new(ORIGIN, account, session::load_cookies(account)?);
+        direct.bootstrap()?;
+        Ok(direct)
+    }
+
+    fn new(origin: &str, account: &str, jar: Jar) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(600)))
+            .user_agent(USER_AGENT)
+            .build()
+            .into();
+        Self {
+            agent,
+            origin: origin.to_owned(),
+            account: account.to_owned(),
+            jar,
+            tokens: None,
+            request: 100_000,
+            verified_rpc: false,
+            last_rotate: Instant::now(),
+        }
+    }
+
+    fn read(&mut self, mut response: ureq::http::Response<ureq::Body>) -> Result<String> {
+        for value in response.headers().get_all("set-cookie") {
+            if let Ok(value) = value.to_str() {
+                self.jar.apply(value);
+            }
+        }
+        let status = response.status();
+        if status.is_redirection() {
+            return Err("NotebookLM session expired".into());
+        }
+        if !status.is_success() {
+            return Err(format!("NotebookLM HTTP {}", status.as_u16()).into());
+        }
+        Ok(response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_string()
+            .map_err(|_| "NotebookLM response could not be read")?)
+    }
+
+    /// Refreshes `__Secure-1PSIDTS` via Google's RotateCookies endpoint when on production origin.
+    pub fn rotate_cookies(&mut self) -> Result<bool> {
+        if self.origin != ORIGIN {
+            return Ok(false);
+        }
+        let before = self.jar.header();
+        let response = self
+            .agent
+            .post(ROTATE_URL)
+            .header("cookie", &before)
+            .header("content-type", "application/json")
+            .send(r#"[000,"-0000000000000000000"]"#)
+            .map_err(|_| "RotateCookies request failed")?;
+        let mut rotated = false;
+        for value in response.headers().get_all("set-cookie") {
+            if let Ok(value) = value.to_str() {
+                let prev = self.jar.changed;
+                self.jar.apply(value);
+                rotated |= self.jar.changed != prev;
+            }
+        }
+        self.last_rotate = Instant::now();
+        if rotated && self.jar.header() != before {
+            self.verified_rpc = true;
+            let _ = session::store_cookies(&self.account, &self.jar.header());
+        }
+        Ok(rotated)
+    }
+
+    fn fetch_bootstrap_once(&mut self) -> Result<Tokens> {
+        let response = self
+            .agent
+            .get(format!("{}/", self.origin))
+            .header("cookie", self.jar.header())
+            .header("accept", "text/html")
+            .call()
+            .map_err(|_| "NotebookLM request failed")?;
+        let html = self.read(response)?;
+        parse_bootstrap(&html, &self.account)
+    }
+
+    fn bootstrap(&mut self) -> Result<()> {
+        match self.fetch_bootstrap_once() {
+            Ok(tokens) => {
+                self.tokens = Some(tokens);
+                Ok(())
+            }
+            Err(first_err) if self.origin == ORIGIN => {
+                if self.rotate_cookies().unwrap_or(false) {
+                    let tokens = self.fetch_bootstrap_once()?;
+                    self.tokens = Some(tokens);
+                    Ok(())
+                } else {
+                    Err(first_err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn rpc(&mut self, method: &str, args: Value, notebook: Option<&str>) -> Result<Value> {
+        if self.origin == ORIGIN && self.last_rotate.elapsed() >= ROTATE_INTERVAL {
+            let _ = self.rotate_cookies();
+        }
+        let tokens = self
+            .tokens
+            .as_ref()
+            .ok_or("NotebookLM session not started")?;
+        self.request += 100_000;
+        let path = notebook.map_or_else(|| "/".to_owned(), |id| format!("/notebook/{id}"));
+        let envelope = json!([[[method, args.to_string(), null, "generic"]]]).to_string();
+        let response = self
+            .agent
+            .post(format!("{}{RPC_PATH}", self.origin))
+            .query("rpcids", method)
+            .query("source-path", &path)
+            .query("rt", "c")
+            .query("_reqid", self.request.to_string())
+            .query("bl", &tokens.build)
+            .query("f.sid", &tokens.session)
+            .header("cookie", self.jar.header())
+            .header("origin", &self.origin)
+            .header("x-same-domain", "1")
+            .send_form([("at", tokens.at.as_str()), ("f.req", envelope.as_str())])
+            .map_err(|_| format!("{method}: NotebookLM request failed"))?;
+        let text = self.read(response)?;
+        let parsed = parse_response(&text, method)?;
+        self.verified_rpc = true;
+        Ok(parsed)
+    }
+}
+
+fn should_persist_rotated_cookies(origin: &str, changed: bool, verified_rpc: bool) -> bool {
+    origin == ORIGIN && changed && verified_rpc
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        if should_persist_rotated_cookies(&self.origin, self.jar.changed, self.verified_rpc) {
+            // Never replace a known session with rotations from a rejected/failed RPC.
+            let _ = session::store_cookies(&self.account, &self.jar.header());
+        }
+    }
+}
+
+impl Remote for Direct {
+    fn notes(&mut self, notebook: &str) -> Result<Inventory> {
+        parse_notes(&self.rpc("cFji9", json!([notebook]), Some(notebook))?)
+    }
+
+    fn create_note(&mut self, notebook: &str) -> Result<String> {
+        // The server ignores title and content here; `update_note` sets both.
+        let raw = self.rpc(
+            "CYK0Xb",
+            json!([notebook, "", [1], null, "New Note"]),
+            Some(notebook),
+        )?;
+        let id = raw[0][0].as_str().or_else(|| raw[0].as_str());
+        Ok(id.ok_or("note creation was not confirmed")?.to_owned())
+    }
+
+    fn update_note(&mut self, notebook: &str, id: &str, title: &str, content: &str) -> Result<()> {
+        self.rpc(
+            "cYAfTb",
+            json!([notebook, id, [[[content, title, [], 0]]]]),
+            Some(notebook),
+        )?;
+        Ok(())
+    }
+
+    fn delete_notes(&mut self, notebook: &str, ids: &[String]) -> Result<()> {
+        self.rpc("AH0mwd", json!([notebook, null, ids]), Some(notebook))?;
+        Ok(())
+    }
+
+    fn notebook(&mut self, notebook: &str) -> Result<Notebook> {
+        let raw = self.rpc(
+            "rLM1Ne",
+            json!([notebook, null, [2], null, 0]),
+            Some(notebook),
+        )?;
+        parse_notebook(&raw, notebook)
+    }
+
+    fn add_text(&mut self, notebook: &str, title: &str, body: &str) -> Result<String> {
+        let source = json!([
+            null,
+            [title, body],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            1
+        ]);
+        let raw = self.rpc(
+            "izAoDd",
+            json!([
+                [source],
+                notebook,
+                [2],
+                [1, null, null, null, null, null, null, null, null, null, [1]]
+            ]),
+            Some(notebook),
+        )?;
+        Ok(raw[0][0][0][0]
+            .as_str()
+            .ok_or("text source was not confirmed")?
+            .to_owned())
+    }
+
+    fn source_text(&mut self, notebook: &str, source: &str) -> Result<String> {
+        let raw = self.rpc("hizoJc", json!([[source], [2], [2]]), Some(notebook))?;
+        let mut text = String::new();
+        collect_text(&raw[3], &mut text);
+        Ok(text)
+    }
+
+    fn delete_source(&mut self, notebook: &str, source: &str) -> Result<()> {
+        self.rpc("tGMBJ", json!([[[source]]]), Some(notebook))?;
+        Ok(())
+    }
+
+    fn notebooks(&mut self) -> Result<Vec<(String, String)>> {
+        let raw = self.rpc("wXbhsf", json!([null, 1, null, [2]]), None)?;
+        let mut out = Vec::new();
+        for row in raw[0].as_array().ok_or("unrecognized notebook list")? {
+            out.push((
+                row[2]
+                    .as_str()
+                    .ok_or("unrecognized notebook list")?
+                    .to_owned(),
+                row[0].as_str().unwrap_or_default().to_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn create_notebook(&mut self, title: &str) -> Result<String> {
+        let raw = self.rpc(
+            "CCqFvf",
+            json!([
+                title,
+                null,
+                null,
+                [2],
+                [1, null, null, null, null, null, null, null, null, null, [1]]
+            ]),
+            None,
+        )?;
+        Ok(raw[2]
+            .as_str()
+            .ok_or("notebook creation was not confirmed")?
+            .to_owned())
+    }
+
+    fn delete_notebook(&mut self, notebook: &str) -> Result<()> {
+        self.rpc("WWINqb", json!([[notebook], [2]]), None)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    const ACCOUNT: &str = "123456789012345678901";
+
+    #[test]
+    fn rotated_cookies_require_a_verified_rpc_before_persistence() {
+        assert!(should_persist_rotated_cookies(ORIGIN, true, true));
+        assert!(!should_persist_rotated_cookies(ORIGIN, true, false));
+        assert!(!should_persist_rotated_cookies(ORIGIN, false, true));
+        assert!(!should_persist_rotated_cookies(
+            "http://127.0.0.1",
+            true,
+            true
+        ));
+    }
+
+    fn frame(method: &str, payload: &Value) -> String {
+        let line = json!([[
+            "wrb.fr",
+            method,
+            payload.to_string(),
+            null,
+            null,
+            null,
+            "generic"
+        ]]);
+        format!(")]}}'\n\n123\n{line}\n")
+    }
+
+    #[test]
+    fn rejects_other_accounts_and_server_errors() {
+        let page = |id: &str| {
+            format!(
+                r#"<script>window.WIZ_global_data = {{"S06Grb":"{id}","W3Yyqf":"{id}","SNlM0e":"a\u003d:1","cfb2h":"b","FdrFJe":"-1"}};</script>"#
+            )
+        };
+        assert_eq!(parse_bootstrap(&page(ACCOUNT), ACCOUNT).unwrap().at, "a=:1");
+        assert!(parse_bootstrap(&page("999999999999999999999"), ACCOUNT).is_err());
+        assert!(parse_bootstrap("<html>sign in</html>", ACCOUNT).is_err());
+
+        let rejected = r#"[["wrb.fr","CYK0Xb",null,null,null,[8],"generic"]]"#;
+        assert!(parse_response(rejected, "CYK0Xb").is_err());
+        let empty = r#"[["wrb.fr","AH0mwd",null,null,null,null,"generic"]]"#;
+        assert_eq!(parse_response(empty, "AH0mwd").unwrap(), Value::Null);
+        assert!(parse_response("<html>", "AH0mwd").is_err());
+    }
+
+    #[test]
+    fn note_rows_separate_live_from_soft_deleted() {
+        let raw = json!([
+            [
+                ["a", ["a", "text", [1], null, "Title"]],
+                [null, ["b", "wrapped", [1], null, "B"]],
+                ["c", null, 2],
+            ],
+            [1, 2]
+        ]);
+        let inventory = parse_notes(&raw).unwrap();
+        assert_eq!(inventory.live.len(), 2);
+        assert_eq!(inventory.live[1].id, "b");
+        assert_eq!(inventory.live[0].content, "text");
+        assert_eq!(inventory.deleted, ["c"]);
+        // An unknown shape stops instead of looking like an empty notebook.
+        assert!(parse_notes(&json!([[["d", null, 3]]])).is_err());
+        assert!(parse_notes(&json!(["x"])).is_err());
+    }
+
+    #[test]
+    fn speaks_batchexecute_over_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let page = format!(
+                r#"WIZ_global_data={{"S06Grb":"{ACCOUNT}","W3Yyqf":"{ACCOUNT}","SNlM0e":"csrf","cfb2h":"bl","FdrFJe":"sid"}}"#
+            );
+            let replies = [page, frame("CYK0Xb", &json!([["note-1"]]))];
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push(head + &String::from_utf8(body).unwrap());
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nset-cookie: SIDCC=new; Path=/\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        let mut direct = Direct::new(&origin, ACCOUNT, Jar::parse("SID=secret"));
+        direct.bootstrap().unwrap();
+        assert_eq!(direct.create_note("nb-1").unwrap(), "note-1");
+        assert!(direct.verified_rpc);
+        let seen = server.join().unwrap();
+        assert!(seen[1].contains("rpcids=CYK0Xb"));
+        assert!(seen[1].contains("at=csrf") && seen[1].contains("f.req="));
+        assert!(seen[1].to_lowercase().contains("sid=secret"));
+        assert!(direct.jar.header().contains("SIDCC=new"));
+    }
+}

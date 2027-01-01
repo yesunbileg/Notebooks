@@ -12,10 +12,12 @@ pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     if v["version"] == 1 && v["op"] == "notebook-status" {
-        return crate::google::notebook_status(root);
+        return crate::publish::status(root);
     }
-    if v["version"] == 1 && v["op"].as_str().is_some_and(|s| s.starts_with("google-")) {
-        return crate::google::handle(root, v);
+    if v["version"] == 1 && v["op"] == "google-session-store" {
+        let account = field(v, "account")?;
+        crate::session::store_cookies(account, field(v, "cookies")?)?;
+        return Ok(json!({"ok":true,"account":account,"stored":true}));
     }
     let service = match field(v, "service")? {
         "claude" => "claude",
@@ -37,8 +39,7 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
         let mut store = Store::open_writer(root)?;
         let built = crate::build::run(&mut store)?;
         store.backup()?;
-        let count = crate::pack::run(&store)?;
-        return Ok(json!({"ok":true,"built":built,"documents":count}));
+        return Ok(json!({"ok":true,"built":built}));
     }
     if v["op"] == "memory" {
         return crate::memory::save(root, service, v);

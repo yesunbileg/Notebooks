@@ -173,10 +173,9 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             crate::files::cleanup_stale_incoming(root, std::time::Duration::from_secs(24 * 3600));
         let built = crate::build::run(&mut s)?;
         s.backup()?;
-        let documents = crate::pack::run(&s)?;
         s.db.execute("UPDATE web_sync_run SET prepared=1 WHERE id=?", [run])?;
         s.backup()?;
-        return Ok(json!({"ok":true,"built":built,"documents":documents}));
+        return Ok(json!({"ok":true,"built":built}));
     }
     Err("unknown checkpoint operation".into())
 }

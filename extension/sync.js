@@ -228,8 +228,8 @@ async function syncBatch({
     throw Error(failures.size + " unreadable chats pending. First: " + id + " (" + reason + ")");
   }
   if (report.done === report.total) {
-    const { built, documents } = await host({ op: "sync-finish", run: job.run });
-    Object.assign(report, { built, documents, prepared: true });
+    const { built } = await host({ op: "sync-finish", run: job.run });
+    Object.assign(report, { built, prepared: true });
     progress(report);
   }
   return report;

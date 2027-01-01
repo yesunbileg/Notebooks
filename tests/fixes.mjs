@@ -136,31 +136,3 @@ test("manifest may read google.com cookies with and without Secure", () => {
   const manifest = JSON.parse(src("manifest.json"));
   assert.ok(manifest.host_permissions.includes("*://google.com/*"));
 });
-
-// Three full Cyrillic Docs: over 1M characters together, far below 500,000 words.
-test("compaction merges full documents up to the NotebookLM word limit", async () => {
-  const { notebook } = await import("../notebooklm.mjs");
-  const account = "123456789012345678901";
-  const text = id => (id + " үг ".repeat(1) + "мэдээлэл ".repeat(100000)).trim();
-  const sources = new Map(["s1", "s2", "s3"].map(id => [id, text(id)]));
-  let merged = "";
-  const rpc = {
-    rLM1Ne: () => [["N", [...sources.keys()].map(id => [[id], "NB Pack " + id, [["doc-" + id]]]), "nb"]],
-    hizoJc: ([[id]]) => [null, null, null, [id === "new" ? merged : sources.get(id)]],
-    izAoDd: args => ((merged = args[0][0][1][1]), [[[["new"]]]]),
-    tGMBJ: () => [],
-  };
-  const direct = {
-    account,
-    notebook: async () => ({ S06Grb: account, SNlM0e: "x", cfb2h: "b", FdrFJe: "s" }),
-    request: async (url, init) => {
-      const [[[method, args]]] = JSON.parse(init.body.get("f.req"));
-      const reply = [["wrb.fr", method, JSON.stringify(rpc[method](JSON.parse(args)))]];
-      return { ok: true, text: async () => JSON.stringify(reply) };
-    },
-  };
-  const result = await notebook({ direct, googleAccount: account, notebookId: "nb", nblmOp: "compact", ownedSourceIds: ["s1", "s2", "s3"] });
-  assert.equal(result.compacted, true);
-  assert.equal(result.mergedCount, 3);
-  assert.ok(merged.length > 2_000_000 && result.totalWords <= 450_000);
-});

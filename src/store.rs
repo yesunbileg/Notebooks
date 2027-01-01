@@ -72,6 +72,54 @@ CREATE TABLE IF NOT EXISTS account_email(
 PRAGMA user_version = 6;
 COMMIT;";
 
+// Note-first publication. The former Docs receipt tables are dropped after a backup.
+const MIGRATION_7: &str = "BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS google_doc;
+DROP TABLE IF EXISTS google_notebook_source;
+DROP TABLE IF EXISTS google_summ_rollover;
+CREATE TABLE nb_notebook(
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, current INTEGER NOT NULL DEFAULT 0,
+    predecessor TEXT
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX nb_current ON nb_notebook(current) WHERE current=1;
+CREATE TABLE nb_note(
+    id          INTEGER PRIMARY KEY,
+    notebook    TEXT NOT NULL REFERENCES nb_notebook(id),
+    key         TEXT NOT NULL,
+    part        INTEGER NOT NULL,
+    remote_id   TEXT,
+    title       TEXT NOT NULL,
+    sha         TEXT,
+    pending_sha TEXT,
+    snapshot    TEXT,
+    items       TEXT NOT NULL,
+    updated_ms  INTEGER NOT NULL,
+    UNIQUE(notebook,key,part)
+);
+CREATE TABLE nb_source(
+    id        INTEGER PRIMARY KEY,
+    notebook  TEXT NOT NULL REFERENCES nb_notebook(id),
+    remote_id TEXT,
+    title     TEXT NOT NULL,
+    sha       TEXT NOT NULL,
+    body      TEXT NOT NULL,
+    members   TEXT NOT NULL,
+    state     TEXT NOT NULL CHECK(state IN ('adding','verified','done'))
+);
+CREATE TABLE nb_sealed(
+    key TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
+    PRIMARY KEY(key,kind,ref)
+) WITHOUT ROWID;
+CREATE TABLE nb_sealed_part(key TEXT PRIMARY KEY, part INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE nb_rollover(
+    old TEXT PRIMARY KEY, new TEXT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE nb_probe(
+    account TEXT PRIMARY KEY, verdict TEXT NOT NULL, report TEXT NOT NULL, at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+PRAGMA user_version = 7;
+COMMIT;";
+
 const SUMM_SKILL: &str = include_str!("summ_skill.md");
 
 const MIGRATION_5: &str = "BEGIN IMMEDIATE;
@@ -194,7 +242,7 @@ impl Store {
                 db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?;
                 version = 1;
             }
-            1..=6 => {}
+            1..=7 => {}
             v => return Err(format!("unknown archive version {v}").into()),
         }
         if version == 1 {
@@ -224,12 +272,19 @@ impl Store {
         }
         if version == 5 {
             db.execute_batch(MIGRATION_6)?;
+            version = 6;
         }
-        Ok(Self {
+        let store = Self {
             db,
             root: root.to_owned(),
             _lock: lock,
-        })
+        };
+        if version == 6 {
+            // Receipt tables are removed, so keep a copy of the database first.
+            store.backup()?;
+            store.db.execute_batch(MIGRATION_7)?;
+        }
+        Ok(store)
     }
 
     /// Adds what is new. An edited message becomes a new revision; nothing is deleted.

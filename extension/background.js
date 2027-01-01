@@ -10,6 +10,7 @@ importScripts(
   "chatgpt_codex.js",
   "sync.js",
   "accounts.js",
+  "notebooklm.js",
 );
 
 const PROVIDERS = {
@@ -55,8 +56,8 @@ const PROVIDERS = {
 
 const STATE_KEY = "nbSyncState";
 const CONCURRENCY_KEY = "nbConcurrency";
+const NBLM_MAX_NOTES = 500;
 const NBLM_MAX_SOURCES = 50;
-const NBLM_RESERVED_SLOTS = 2;
 
 let runningPromise = null;
 let startingJob = false;
@@ -229,6 +230,37 @@ async function refreshDiscovery(includeExperimental = false, force = true) {
   lastDiscovery = { at: Date.now(), includeExperimental, result };
   return result;
 }
+
+// NotebookLM account discovery is deliberately independent from Gemini and AI Studio.
+// Keep the exact tab/container so Incognito and regular sessions never get mixed.
+async function invokeNotebookLmIdentity(tab) {
+  const [result] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    world: "MAIN",
+    func: notebookLmPageIdentity,
+  });
+  if (result?.error) throw Error("NotebookLM identity could not be read");
+  return result?.result;
+}
+
+async function refreshNotebookLmDiscovery() {
+  const tabs = await chrome.tabs.query({ url: "https://notebook.google.com/*" });
+  return discoverNotebookLmAccounts(tabs, invokeNotebookLmIdentity);
+}
+
+function serializeNotebookLmAccounts(accounts) {
+  return [...accounts.values()].map(entry => ({
+    key: entry.key,
+    account: entry.account,
+    label: entry.label,
+    incognito: entry.incognito,
+    tabCount: entry.tabs.length,
+    tabId: entry.tabId,
+    tabTitle: entry.tabTitle,
+    tabUrl: entry.tabUrl,
+    notebookId: entry.notebookId,
+  }));
+}
 async function hydrateState() {
   if (!currentState.running && !Object.keys(currentState.accounts || {}).length) {
     try {
@@ -250,51 +282,23 @@ async function loadCooldowns() {
 
 // Capacity is informational only. Never query a Google tab for publication state.
 async function fetchNotebookLmStatus() {
-  // The publisher records the fill level in the archive; older storage keys are the fallback.
+  // `notebooks publish` records the fill level in the archive.
+  const unknown = { ok: true, noteCount: null, sourceCount: null, maxNotes: NBLM_MAX_NOTES, maxSources: NBLM_MAX_SOURCES };
   try {
     const host = await sendNative({ version: 1, op: "notebook-status" });
-    if (host?.ok === true && Number.isInteger(host.sourceCount))
+    if (host?.ok === true && Number.isInteger(host.sourceCount) && Number.isInteger(host.noteCount))
       return {
-        ok: true,
-        live: false,
+        ...unknown,
         title: host.title || "",
+        noteCount: host.noteCount,
         sourceCount: host.sourceCount,
-        maxSources: NBLM_MAX_SOURCES,
-        reservedSlots: NBLM_RESERVED_SLOTS,
-        freeSlots: Math.max(0, NBLM_MAX_SOURCES - host.sourceCount),
-        usableSlots: Math.max(0, NBLM_MAX_SOURCES - NBLM_RESERVED_SLOTS - host.sourceCount),
         updatedAt: host.updatedAt || 0,
       };
   } catch {}
   finally {
     if (!runningPromise) closeNativeWhenIdle();
   }
-  const s = await chrome.storage.local.get([
-    "nblmSourceCount",
-    "nblmMaxSources",
-    "nblmReservedSlots",
-    "nblmUsableSlots",
-    "nblmTitle",
-    "nblmUpdatedAt",
-  ]);
-  if (Number.isInteger(s.nblmSourceCount)) {
-    const maxSources = Number.isInteger(s.nblmMaxSources) ? s.nblmMaxSources : NBLM_MAX_SOURCES;
-    const reservedSlots = Number.isInteger(s.nblmReservedSlots) ? s.nblmReservedSlots : NBLM_RESERVED_SLOTS;
-    return {
-      ok: true,
-      live: false,
-      title: s.nblmTitle || "",
-      sourceCount: s.nblmSourceCount,
-      maxSources,
-      reservedSlots,
-      freeSlots: Math.max(0, maxSources - s.nblmSourceCount),
-      usableSlots: Number.isInteger(s.nblmUsableSlots)
-        ? s.nblmUsableSlots
-        : Math.max(0, maxSources - reservedSlots - s.nblmSourceCount),
-      updatedAt: s.nblmUpdatedAt || 0,
-    };
-  }
-  return { ok: true, live: false, sourceCount: null, maxSources: NBLM_MAX_SOURCES, reservedSlots: NBLM_RESERVED_SLOTS };
+  return unknown;
 }
 function recomputeCounts() {
   const vals = Object.values(currentState.accounts);
@@ -446,11 +450,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg.type === "refresh") {
       await hydrateState();
-      const { accounts, unavailable } = await refreshDiscovery(msg.includeExperimental === true, msg.cached !== true);
+      const [discovery, notebookLm] = await Promise.all([
+        refreshDiscovery(msg.includeExperimental === true, msg.cached !== true),
+        refreshNotebookLmDiscovery(),
+      ]);
       sendResponse({
         ok: true,
-        accounts: serializeDiscovered(accounts),
-        unavailable: unavailable.length,
+        accounts: serializeDiscovered(discovery.accounts),
+        unavailable: discovery.unavailable.length,
+        notebookLmAccounts: serializeNotebookLmAccounts(notebookLm.accounts),
+        notebookLmUnavailable: notebookLm.unavailable.length,
+        notebookLmUnavailableDetails: notebookLm.unavailable.map(item => ({
+          incognito: item.incognito,
+          reason: item.reason,
+        })),
         concurrency: currentState.concurrency,
         state: currentState,
       });
@@ -459,55 +472,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "capture-session") {
       try {
         if (!chrome.cookies?.getAll) throw Error("Reload extension to enable cookies permission");
-        const disc = await refreshDiscovery(false, false);
-        const listAcc = disc.accounts instanceof Map
-          ? [...disc.accounts.entries()].map(([key, v]) => ({ key, ...v }))
-          : Array.isArray(disc.accounts)
-            ? disc.accounts
-            : Object.entries(disc.accounts || {}).map(([key, v]) => ({ key, ...v }));
-        const candidates = listAcc.filter(a => { const s = a && (a.service || a.provider?.key); return s === "gemini" || s === "ai_studio"; }).map(a => ({ ...a, service: a.service || a.provider?.key }));
-        const target = msg.selected
-          ? candidates.find(a => a.key === msg.selected || a.account === msg.selected)
-          : candidates[0];
-        if (!target || !/^\d{21}$/.test(target.account || "")) {
-          throw Error("Open a signed-in Gemini or AI Studio tab first");
-        }
-        const tab = target.tabs?.[0];
-        // Read the cookie store that holds this very tab, not the default one.
-        const storeId = tab?.cookieStoreId ||
-          (await chrome.cookies.getAllCookieStores?.())?.find(s => s.tabIds?.includes(tab?.id))?.id;
-        const storeOpt = storeId ? { storeId } : {};
-        const merged = new Map();
-        const queries = [
-          { domain: "google.com", ...storeOpt },
-          { url: "https://gemini.google.com/", ...storeOpt },
-          { url: "https://aistudio.google.com/", ...storeOpt },
-        ];
-        for (const q of queries) {
-          const list = await chrome.cookies.getAll(q);
-          for (const c of list || []) {
-            if (!c?.name || typeof c.value !== "string" || !c.value.length) continue;
-            const d = String(c.domain || "");
-            if (d === "google.com" || d === ".google.com" || d === "gemini.google.com" || d === "aistudio.google.com") {
-              if (!merged.has(c.name) || d === ".google.com") merged.set(c.name, c.value);
-            }
-          }
-        }
-        if (!merged.has("SID") && !merged.has("__Secure-1PSID")) {
-          throw Error("Missing core Google auth cookies (SID / __Secure-1PSID). Try selecting a Gemini tab or checking Brave cookie settings.");
-        }
-        const pairs = [...merged.entries()].map(([k, v]) => k + "=" + v);
-        const header = pairs.join("; ");
-        const res = await sendNative({
-          version: 1,
-          op: "google-session-store",
-          account: target.account,
-          cookies: header,
+        const disc = await refreshNotebookLmDiscovery();
+        const captured = await captureNotebookLmSession({
+          selected: msg.selected,
+          accounts: disc.accounts,
+          readIdentity: invokeNotebookLmIdentity,
+          getCookieStores: () => chrome.cookies.getAllCookieStores?.() || [],
+          getCookies: options => chrome.cookies.getAll(options),
+          storeSession: ({ account, cookies }) => sendNative({
+            version: 1,
+            op: "google-session-store",
+            account,
+            cookies,
+          }),
         });
-        if (!res?.ok) throw Error(res?.error || "Keyring store failed");
-        sendResponse({ ok: true, account: target.account, service: target.service, cookieCount: pairs.length });
+        sendResponse({ ok: true, ...captured });
       } catch (err) {
-        sendResponse({ ok: false, error: err?.message || "Session capture failed" });
+        sendResponse({ ok: false, error: err?.message || "NotebookLM session capture failed" });
       }
       return;
     }

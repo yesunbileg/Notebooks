@@ -144,9 +144,7 @@ pub fn rebuild_active(store: &Store, root: &Path) -> Result<Vec<Value>> {
 
     let data_dir = root.join(".data");
     let mut manifest = Vec::new();
-    // Reserve space for the SHA256 marker, digest and surrounding newlines.
-    const FOOTER: usize = "\nSHA256: ".len() + 64 + 1;
-    for chunk in crate::pack::split_text(&text, 1_000_000 - FOOTER, 500_000 - 2) {
+    for chunk in crate::text::split_text(&text, crate::build::LIMIT, usize::MAX / 2) {
         let n = manifest.len() + 1;
         let title = if n == 1 {
             "NB Memory".to_owned()

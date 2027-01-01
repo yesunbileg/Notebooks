@@ -3,33 +3,95 @@ mod build;
 mod checkpoint;
 mod codex;
 mod files;
-mod google;
 mod memory;
 mod model;
+mod nblm;
 mod opencode;
-mod pack;
-mod rollover;
+mod probe;
+mod publish;
+mod session;
 mod store;
 mod summ;
 mod sync;
+mod text;
 mod time;
 mod verify;
 mod web;
 
 use model::Result;
+use nblm::Remote;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use store::Store;
 
-const USAGE: &str =
-    "usage: notebooks <setup|sync|build|notes-plan|status|verify|pack|summ [--packs|--rollover]>";
+const USAGE: &str = "usage: notebooks <setup|sync|build|status|verify|plan|summ>
+       notebooks session <google-account-id>
+       notebooks smoke <google-account-id>
+       notebooks probe <google-account-id>
+       notebooks publish <google-account-id> [notebook-id]";
 
 fn root() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("NOTEBOOKS_HOME").filter(|v| !v.is_empty()) {
         return Ok(dir.into());
     }
     Ok(PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?).join("Memory"))
+}
+
+/// Commands that talk to NotebookLM with the keyring session. All are started by hand.
+fn remote_command(command: &str, account: &str, rest: &[String]) -> Result<ExitCode> {
+    match (command, rest) {
+        ("session", []) => {
+            let mut direct = nblm::Direct::connect(account)?;
+            let notebooks = direct.notebooks()?;
+            println!(
+                "NotebookLM session is valid for this account; read-only notebook list: {}",
+                notebooks.len()
+            );
+        }
+        ("smoke", []) => {
+            let mut remote = nblm::Direct::connect(account)?;
+            for line in probe::smoke(&mut remote)? {
+                println!("{line}");
+            }
+        }
+        ("probe", []) => {
+            let store = Store::open(&root()?)?;
+            let mut remote = nblm::Direct::connect(account)?;
+            let outcome = probe::run(&mut remote, publish::Limits::default(), true)?;
+            store.db.execute(
+                "INSERT OR REPLACE INTO nb_probe VALUES(?,?,?,unixepoch()*1000)",
+                [account, outcome.verdict, &outcome.report.join("\n")],
+            )?;
+            if outcome.verdict != probe::FREED {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        ("publish", [] | [_]) => {
+            let mut store = Store::open(&root()?)?;
+            let mut remote = nblm::Direct::connect(account)?;
+            let r = publish::run(
+                &mut store,
+                &mut remote,
+                account,
+                rest.first().map(String::as_str),
+                publish::Limits::default(),
+            )?;
+            store.backup()?;
+            println!(
+                "Notes: {} created, {} updated, {} unchanged, {} freed\nText sources added: {}  Rollovers: {}",
+                r.created, r.updated, r.skipped, r.deleted, r.sources, r.rollovers
+            );
+            for conflict in &r.conflicts {
+                eprintln!("Conflict: {conflict}");
+            }
+            if !r.conflicts.is_empty() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run() -> Result<ExitCode> {
@@ -41,13 +103,8 @@ fn run() -> Result<ExitCode> {
         web::native(&root()?)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if args == ["summ", "--rollover"] {
-        rollover::plan(std::io::stdin().lock(), std::io::stdout().lock())?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if args == ["summ", "--packs"] {
-        summ::packs(&root()?.join(".data/packs"), std::io::stdout().lock())?;
-        return Ok(ExitCode::SUCCESS);
+    if let [command, account, rest @ ..] = args.as_slice() {
+        return remote_command(command, account, rest);
     }
     let [command] = args.as_slice() else {
         return Err(USAGE.into());
@@ -68,11 +125,21 @@ fn run() -> Result<ExitCode> {
             }
         }
         "build" => println!("Built: {}", build::run(&mut Store::open(&root)?)?),
-        "notes-plan" => pack::notes_plan(&Store::open(&root)?)?,
-        "pack" => println!(
-            "Prepared: {} local documents",
-            pack::run(&Store::open(&root)?)?
-        ),
+        "plan" => {
+            let limits = publish::Limits::default();
+            let p = publish::plan(&Store::open(&root)?, limits)?;
+            println!(
+                "Chats: {}\nChat notes: {}\nMemory notes: {}\nNotes: {}/{}\nText sources: {}/{}\nNotebooks: {}\nEstimate for an empty notebook.",
+                p.chats,
+                p.chat_notes,
+                p.memory_notes,
+                p.notes,
+                limits.notes,
+                p.sources,
+                limits.sources,
+                p.notebooks
+            );
+        }
         "verify" => {
             if verify::run(&Store::open(&root)?)? > 0 {
                 return Ok(ExitCode::FAILURE);
@@ -116,9 +183,9 @@ fn run() -> Result<ExitCode> {
                 );
             }
             println!(
-                "Verified Docs: {}  Verified NotebookLM pack receipts: {}",
-                count("SELECT count(*) FROM google_doc WHERE verified=1")?,
-                count("SELECT count(*) FROM google_notebook_source WHERE verified=1")?
+                "Published notes: {}  Text sources: {}",
+                count("SELECT count(*) FROM nb_note WHERE sha IS NOT NULL")?,
+                count("SELECT count(*) FROM nb_source WHERE state='done'")?
             );
         }
         _ => return Err(USAGE.into()),

@@ -248,10 +248,10 @@ fn long_unicode_message_is_lossless_and_bounded() {
     append(&path, &message("user", "done"));
     assert!(sandbox.run("setup").0);
     assert!(sandbox.run("sync").0);
-    assert_eq!(sandbox.run("build").1, "Built: 3\n");
+    assert_eq!(sandbox.run("build").1, "Built: 5\n");
     let mut docs = sandbox.outbox();
     docs.sort_by_key(|d| d.lines().nth(1).unwrap().to_owned());
-    assert!(docs.iter().all(|d| d.encode_utf16().count() <= 1_000_000));
+    assert!(docs.iter().all(|d| d.encode_utf16().count() <= 490_000));
     assert_eq!(
         docs.iter()
             .flat_map(|d| d.lines())
@@ -369,40 +369,4 @@ fn execution_history_preserves_prompt_fallback_and_replays_once() {
     let docs = sandbox.outbox();
     assert_eq!(docs.len(), 1);
     assert!(docs[0].contains("user prompt") && !docs[0].contains("PRIVATE"));
-}
-
-#[test]
-fn summ_packs_checks_every_document_before_output() {
-    let sandbox = Sandbox::new("summ-packs");
-    let home = sandbox.0.join("Memory");
-    let dir = home.join(".data/packs");
-    fs::create_dir_all(&dir).unwrap();
-    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    fs::write(dir.join(format!("{sha}.txt")), "abc").unwrap();
-    let bad = "0".repeat(64);
-    fs::write(dir.join(format!("{bad}.txt")), "changed").unwrap();
-    for ids in [
-        vec![sha],
-        vec![],
-        vec![sha, sha],
-        vec![sha, "../bad"],
-        vec![sha, &bad],
-    ] {
-        let docs: Vec<_> = ids
-            .iter()
-            .map(|id| serde_json::json!({"sha256":id}))
-            .collect();
-        fs::write(
-            dir.join("manifest.json"),
-            serde_json::json!({"documents":docs}).to_string(),
-        )
-        .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_notebooks"))
-            .args(["summ", "--packs"])
-            .env("NOTEBOOKS_HOME", &home)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.success(), ids == [sha]);
-        assert_eq!(out.stdout.is_empty(), ids != [sha]);
-    }
 }

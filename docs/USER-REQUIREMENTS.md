@@ -1,5 +1,7 @@
 # Personal AI Archive & NotebookLM System (repo:Notebooks)
 
+> **v0.3 (Note First)** нь доорх Google Docs / Drive-той холбоотой заалтуудыг (§1, §4, §10, §16) орлоно: Docs, Drive хэрэглэхгүй. Дэлгэрэнгүй: [NOTE-FIRST.md](NOTE-FIRST.md).
+
 ## 1. Зорилго
 
 Web болон local AI үйлчилгээний чат, Memory, файлыг нэг архивт давхардалгүй хадгалж, Google Docs болон NotebookLM-д sync хийнэ.
@@ -77,6 +79,9 @@ Web болон local AI үйлчилгээний чат, Memory, файлыг н
 
 ## 10. NotebookLM
 
+- NotebookLM нь Gemini болон AI Studio-оос тусдаа account discovery/session adapter байна.
+- Зөвхөн нэвтэрсэн `notebook.google.com` tab-аас Account ID-г баталгаажуулна; Gemini эсвэл AI Studio tab-аас NotebookLM identity таамаглахгүй.
+- Brave regular болон Incognito/container бүрийн session-ийг тусад нь сонгож, зөвхөн тухайн tab-ийн cookie store-ийг ашиглана. Incognito store тодорхойгүй бол regular cookie руу fallback хийхгүй.
 - Нэг Google account. Бүх AI account нэг идэвхтэй notebook-т.
 - 50 source, NB source бүр 500,000 үг, Google Doc 1,000,000 тэмдэгт.
 - Шинэ мэдээлэл эхлээд Doc-д орж sync хийгдэнэ.
@@ -134,7 +139,8 @@ END CONVERSATION
 
 ## 14. Extension UI
 
-Account, logo, All, Sync, Resume, progress, шинэ/алгассан/алдаа, source-ийн тоо, дүүргэлт. Аль болох цөөн алхам.
+Account, logo, All, Sync, Resume, progress, шинэ/алгассан/алдаа, source-ийн тоо, дүүргэлт.
+NotebookLM session capture нь тусдаа NotebookLM account picker ашиглаж, Gemini/AI Studio account picker-ээс хамаарахгүй. Аль болох цөөн алхам.
 
 ## 15. Аюулгүй байдал
 

@@ -10,6 +10,7 @@ const companies = {
 const pickers = Object.keys(companies);
 let discovered = [], unavailable = 0;
 let groups = [];
+let notebookLmAccounts = [], notebookLmUnavailable = 0, notebookLmFailure = "";
 function groupAccounts(entries) {
   const byId = new Map();
   for (const entry of entries) {
@@ -26,8 +27,27 @@ function groupAccounts(entries) {
 function selection() {
   return groups.filter(g => ["all", g.key].includes(el(g.company).value));
 }
-function googleSelection() {
-  return groups.find(g => g.company === "google" && g.key === el("google").value)?.entries[0];
+function notebookSelection() {
+  return notebookLmAccounts.find(account => account.key === el("notebooklm-account").value);
+}
+function populateNotebookLmPicker(entries) {
+  const picker = el("notebooklm-account");
+  const previous = picker.value;
+  notebookLmAccounts = Array.isArray(entries) ? entries : [];
+  picker.replaceChildren();
+  if (!notebookLmAccounts.length) {
+    picker.add(new Option("No NotebookLM tabs", ""));
+    picker.value = "";
+    picker.disabled = true;
+    return;
+  }
+  picker.add(new Option("Select NotebookLM tab", ""));
+  for (const account of notebookLmAccounts) {
+    picker.add(new Option(account.label || account.account.slice(-6), account.key));
+  }
+  // Never silently select an old/regular tab; require explicit tab selection.
+  picker.value = notebookLmAccounts.some(account => account.key === previous) ? previous : "";
+  picker.disabled = false;
 }
 function busy(locked) {
   const sources = selection().flatMap(g => g.entries);
@@ -36,7 +56,8 @@ function busy(locked) {
   el("concurrency").disabled = el("toggle").disabled = locked || !groups.length;
   el("refresh").disabled = locked;
   el("memory").disabled = locked || !sources.some(a => a.capabilities?.memory !== false);
-  el("session").disabled = locked || !googleSelection();
+  el("notebooklm-account").disabled = locked || !notebookLmAccounts.length;
+  el("session").disabled = locked || !notebookSelection();
 }
 function updateSelection() {
   const selected = selection();
@@ -48,7 +69,8 @@ function updateSelection() {
   const hints = [];
   if (sources.length && sources.every(a => a.capabilities?.memory === false)) hints.push("Memory unavailable");
   if (sources.length && sources.every(a => a.capabilities?.fileBytes === false)) hints.push("Text and file details only");
-  if (unavailable) hints.push(unavailable + (unavailable === 1 ? " tab unavailable" : " tabs unavailable"));
+  if (unavailable) hints.push(unavailable + (unavailable === 1 ? " AI tab unavailable" : " AI tabs unavailable"));
+  if (notebookLmUnavailable) hints.push(notebookLmUnavailable + (notebookLmUnavailable === 1 ? " NotebookLM tab unavailable" : " NotebookLM tabs unavailable") + (notebookLmFailure ? " · " + notebookLmFailure : ""));
   el("hint").textContent = hints.join(" · ");
 }
 function allValue(id) {
@@ -150,6 +172,11 @@ async function refresh() {
   if (!resp?.ok) throw Error(resp?.error || "Account discovery failed");
   discovered = resp.accounts || [];
   unavailable = resp.unavailable || 0;
+  notebookLmUnavailable = resp.notebookLmUnavailable || 0;
+  populateNotebookLmPicker(resp.notebookLmAccounts || []);
+  notebookLmFailure = Array.isArray(resp.notebookLmUnavailableDetails)
+    ? resp.notebookLmUnavailableDetails.find(item => item?.reason)?.reason || ""
+    : "";
   groups = groupAccounts(discovered);
   populatePickers();
   if (Number.isInteger(resp.concurrency)) el("concurrency").value = String(resp.concurrency);
@@ -160,10 +187,14 @@ async function refresh() {
     el("bar").hidden = true;
     el("pickers").hidden = el("actions").hidden = false;
     el("background-note").hidden = true;
-    el("status").textContent = groups.length ? "Ready to sync" : "No accounts yet";
+    el("status").textContent = groups.length ? "Ready to sync"
+      : notebookLmAccounts.length ? "NotebookLM connected" : "No accounts yet";
     el("report").textContent = groups.length
-      ? groups.length + (groups.length === 1 ? " account connected" : " accounts connected")
-      : "Open a signed-in AI tab, then refresh accounts.";
+      ? groups.length + (groups.length === 1 ? " AI account connected" : " AI accounts connected")
+      : notebookLmAccounts.length
+        ? notebookLmAccounts.length + (notebookLmAccounts.length === 1 ? " NotebookLM tab available" : " NotebookLM tabs available")
+        : "Open a signed-in NotebookLM tab, enable Incognito access for this extension if needed, then refresh." +
+          (notebookLmFailure ? "\\nNotebookLM detection: " + notebookLmFailure : "");
     busy(false);
   }
 }
@@ -201,16 +232,19 @@ el("concurrency").onchange = () => {
 el("sync").onclick = () => startJob("start");
 el("resume").onclick = () => startJob("resume");
 el("memory").onclick = () => startJob("memory");
+el("notebooklm-account").onchange = () => busy(false);
 el("session").onclick = async () => {
-  const google = googleSelection();
-  if (!google) return;
+  const notebook = notebookSelection();
+  if (!notebook) return;
   busy(true);
-  el("status").textContent = "Google session";
-  el("report").textContent = "Capturing Google session…";
+  el("status").textContent = "NotebookLM session";
+  el("report").textContent = "Capturing the selected NotebookLM tab session…";
   try {
-    const resp = await chrome.runtime.sendMessage({ type: "capture-session", selected: google.key });
-    if (!resp?.ok) throw Error(resp?.error || "Session capture failed");
-    el("report").textContent = "Session saved · " + resp.account.slice(0, 8) + "… (" + resp.cookieCount + " cookies → keyring)";
+    const resp = await chrome.runtime.sendMessage({ type: "capture-session", selected: notebook.key });
+    if (!resp?.ok) throw Error(resp?.error || "NotebookLM session capture failed");
+    const context = resp.incognito ? "Incognito" : "Brave";
+    el("report").textContent = "NotebookLM session saved · " + context + " · " +
+      resp.account.slice(-6) + " · " + resp.cookieCount + " cookies → keyring";
   } catch (err) {
     el("report").textContent = "Session failed · " + (err?.message || "unknown error");
   } finally {
@@ -223,19 +257,17 @@ chrome.runtime.onMessage.addListener(msg => {
 async function loadNotebookStatus() {
   try {
     const s = await chrome.runtime.sendMessage({ type: "nblm-status" });
-    if (s?.ok && Number.isInteger(s.sourceCount)) {
-      const max = Number.isInteger(s.maxSources) ? s.maxSources : 50;
-      const free = Number.isInteger(s.freeSlots) ? s.freeSlots : Math.max(0, max - s.sourceCount);
-      const usable = Number.isInteger(s.usableSlots) ? s.usableSlots : Math.max(0, free - 2);
-      el("nblm").textContent = "NotebookLM · " + s.sourceCount + "/" + max +
-        " sources · " + usable + " usable" + (s.live ? "" : " · cached");
-      el("nblm").title = [s.title, free + " free slots"].filter(Boolean).join(" · ");
+    if (s?.ok && Number.isInteger(s.noteCount) && Number.isInteger(s.sourceCount)) {
+      el("nblm").textContent = "NotebookLM · " + s.noteCount + "/" + (s.maxNotes || 500) + " notes · " +
+        s.sourceCount + "/" + (s.maxSources || 50) + " sources";
+      el("nblm").title = [s.title, s.updatedAt ? "As of " + new Date(s.updatedAt).toLocaleString() : ""]
+        .filter(Boolean).join(" · ");
       return;
     }
   } catch {
     // Capacity is optional when offline.
   }
-  el("nblm").textContent = "NotebookLM capacity unavailable";
+  el("nblm").textContent = "NotebookLM · not published yet";
 }
 async function reload() {
   busy(true);

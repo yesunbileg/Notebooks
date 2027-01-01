@@ -62,15 +62,21 @@
   <footer>
     <div class="capacity">
       <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg>
-      <p id="nblm">NotebookLM capacity unavailable</p>
+      <p id="nblm">NotebookLM · not published yet</p>
     </div>
     <details>
       <summary>Sync settings <span id="version"></span></summary>
       <label for="concurrency">Parallel accounts (1–16)
         <input id="concurrency" type="number" min="1" max="16" value="4">
       </label>
-      <p id="session-note">Select one Google account to save its Google session in your OS keyring for browser-free publishing.</p>
-      <button id="session" disabled aria-describedby="session-note">Save Google session to keyring</button>
+      <div class="session-account">
+        <label for="notebooklm-account">NotebookLM account</label>
+        <select id="notebooklm-account" disabled>
+          <option value="">No NotebookLM tabs</option>
+        </select>
+      </div>
+      <p id="session-note">Choose a signed-in notebook.google.com tab. NotebookLM is detected independently from Gemini and AI Studio, including Incognito.</p>
+      <button id="session" disabled aria-describedby="session-note">Save NotebookLM session</button>
     </details>
   </footer>
   <script src="popup.js"></script>

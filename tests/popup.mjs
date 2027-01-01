@@ -94,12 +94,26 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
     {service:"chatgpt_codex", key:"chatgpt_codex:user/workspace", account:"user/workspace"},
   );
   const sent = [];
+  const captureRequests = [];
+  const notebookLmAccount = {
+    key: "notebooklm:112500568870931607709:incognito-store",
+    account: "112500568870931607709",
+    label: "160709 · Incognito",
+    incognito: true,
+    tabCount: 1,
+  };
   let update;
   const runtime = {
     onMessage: { addListener(fn) { update = fn; } },
     async sendMessage(msg) {
-      if (msg.type === "refresh") return { ok: true, accounts, concurrency: 4 };
-      if (msg.type === "nblm-status") return { ok: true, sourceCount: 19, live: false };
+      if (msg.type === "refresh") return {
+        ok: true, accounts, notebookLmAccounts: [notebookLmAccount], notebookLmUnavailable: 0, concurrency: 4,
+      };
+      if (msg.type === "nblm-status") return { ok: true, noteCount: 123, sourceCount: 19 };
+      if (msg.type === "capture-session") {
+        captureRequests.push(msg);
+        return { ok: true, account: notebookLmAccount.account, incognito: true, cookieCount: 19 };
+      }
       sent.push(msg);
       return { ok: true, state: { running: true, totalAccounts: 1, totals: { filesPending: 3 } } };
     },
@@ -114,7 +128,16 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
   assert.equal(els.anthropic.children.length, 6);
   assert.equal(els.openai.children.length, 2);
   assert.equal(els.action.textContent, "Sync 9 accounts");
+  assert.equal(els["notebooklm-account"].value, "");
   assert.equal(els.session.disabled, true);
+  els["notebooklm-account"].value = notebookLmAccount.key;
+  els["notebooklm-account"].onchange();
+  assert.equal(els.session.disabled, false);
+  await els.session.onclick();
+  assert.equal(captureRequests.length, 1);
+  assert.equal(captureRequests[0].type, "capture-session");
+  assert.equal(captureRequests[0].selected, notebookLmAccount.key);
+  assert.match(els.report.textContent, /Incognito.*607709.*19 cookies/);
   els.toggle.onclick();
   assert.equal(els.sync.disabled, true);
   assert.equal(els.toggle.textContent, "Select all");
@@ -123,7 +146,7 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
   els.anthropic.onchange();
   assert.equal(els.memory.disabled, true);
   assert.match(els.hint.textContent, /Memory unavailable/);
-  assert.match(els.nblm.textContent, /19\/50.*cached/);
+  assert.match(els.nblm.textContent, /123\/500 notes.*19\/50 sources/);
   els.google.value = "google:account-2";
   els.google.onchange();
   assert.equal(els.action.textContent, "Sync 2 accounts");
@@ -157,5 +180,5 @@ test("popup keeps the selected account across Sync, Resume and Memory and shows 
   await els.refresh.onclick();
   assert.equal(els.sync.disabled, true);
   assert.equal(els.refresh.disabled, false);
-  assert.equal(els.status.textContent, "No accounts yet");
+  assert.equal(els.status.textContent, "NotebookLM connected");
 });

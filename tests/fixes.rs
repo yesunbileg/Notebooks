@@ -441,24 +441,16 @@ fn many_missing_chats_warn_and_volatile_reads_are_repeated() {
 }
 
 #[test]
-fn notebook_fill_level_is_recorded_for_the_bound_account() {
+fn notebook_fill_level_is_unknown_until_publication_and_docs_ops_are_gone() {
     let s = Sandbox::new("nblm");
-    assert_eq!(
-        s.native(json!({"version":1,"op":"notebook-status"}))["sourceCount"],
-        Value::Null
-    );
-    let account = "123456789012345678901";
-    let status = json!({"version":1,"op":"google-notebook-status","account":account,
-        "notebook_id":"nb","title":"N","source_count":12});
-    assert_eq!(s.native(status.clone())["ok"], false); // no bound account yet
-    s.archive()
-        .execute("INSERT INTO google_account VALUES(1,?)", [account])
-        .unwrap();
-    assert_eq!(s.native(status)["ok"], true);
-    assert_eq!(
-        s.native(json!({"version":1,"op":"notebook-status"}))["sourceCount"],
-        12
-    );
+    let status = s.native(json!({"version":1,"op":"notebook-status"}));
+    assert_eq!(status["noteCount"], Value::Null);
+    assert_eq!(status["sourceCount"], Value::Null);
+    for op in ["google-plan", "google-verified", "google-receipts"] {
+        let reply = s.native(json!({"version":1,"op":op,"account":"123456789012345678901"}));
+        assert_eq!(reply["ok"], false, "{op}");
+    }
+    assert!(!s.run("pack").0);
 }
 
 #[test]
@@ -511,7 +503,6 @@ fn verify_requires_manifests_after_generation_but_not_before() {
     assert_eq!(import(&s, "c", json!({}))["ok"], true);
     assert!(s.run("build").0);
     assert!(s.run("verify").0);
-    assert!(s.run("pack").0);
     assert_eq!(
         s.native(
             json!({"version":1,"service":"claude","account":"a","op":"memory","memory":"hello"})
@@ -519,31 +510,9 @@ fn verify_requires_manifests_after_generation_but_not_before() {
         true
     );
     assert!(s.run("verify").0);
-    let data = s.0.join("Memory/.data");
-    let pack = data.join("packs/manifest.json");
-    let memory = data.join("memory-manifest.json");
-    let original = fs::read(&pack).unwrap();
-    let mut manifest: Value = serde_json::from_slice(&original).unwrap();
-    let entry = manifest["documents"][0].clone();
-    assert!(entry.is_object());
-    for docs in [json!([]), json!([entry, entry])] {
-        manifest["documents"] = docs;
-        fs::write(&pack, manifest.to_string()).unwrap();
-        assert!(!s.run("verify").0);
-    }
-    fs::write(&pack, original).unwrap();
-    fs::rename(data.join("packs"), data.join("aside")).unwrap();
-    assert!(!s.run("verify").0);
-    fs::rename(data.join("aside"), data.join("packs")).unwrap();
-    assert!(s.run("verify").0);
-    fs::remove_file(data.join("pack-manifest.sha256")).unwrap();
-    assert!(s.run("verify").0); // Legacy archives have no digest.
-    fs::remove_file(&pack).unwrap();
+    let memory = s.0.join("Memory/.data/memory-manifest.json");
     fs::remove_file(&memory).unwrap();
     let (ok, out) = s.run("verify");
-    assert!(
-        !ok && out.contains("packs/manifest.json") && out.contains("memory-manifest.json"),
-        "{out}"
-    );
-    assert!(!pack.exists() && !memory.exists());
+    assert!(!ok && out.contains("memory-manifest.json"), "{out}");
+    assert!(!memory.exists());
 }

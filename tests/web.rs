@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 #[test]
-fn framed_input_replay_reject_and_pack() {
+fn framed_input_replay_reject_and_build() {
     let root = std::env::temp_dir().join(format!("nb-web-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let run = |cmd: &str| {
@@ -61,7 +61,6 @@ fn framed_input_replay_reject_and_pack() {
     v["account"] = json!("b");
     assert_eq!(send(v)["new"], 1);
     assert!(run("build").output().unwrap().status.success());
-    assert!(run("pack").output().unwrap().status.success());
     let docs = fs::read_dir(root.join(".data/outbox"))
         .unwrap()
         .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
@@ -78,9 +77,6 @@ fn framed_input_replay_reject_and_pack() {
     assert_eq!(send(prepare.clone())["built"], 1);
     assert_eq!(send(prepare)["built"], 0);
     assert_eq!(fs::read_dir(root.join("Files/1970-01")).unwrap().count(), 1);
-    let path = root.join(".data/packs/manifest.json");
-    let j: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(j["documents"][0]["parts"].as_array().unwrap().len(), 3);
     let part = fs::read_dir(root.join(".data/outbox"))
         .unwrap()
         .next()
