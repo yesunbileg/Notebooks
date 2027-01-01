@@ -485,11 +485,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       try {
         if (!chrome.cookies?.getAll) throw Error("Reload extension to enable cookies permission");
         const disc = await refreshNotebookLmDiscovery();
-        const acct = disc.accounts.find(a => a.key === msg.selected) || disc.accounts[0];
+        const list = [...disc.accounts.values()];
+        const acct = list.find(a => a.key === msg.selected) || list[0];
         if (!acct) throw Error("Select a signed-in NotebookLM tab first");
-        const idInfo = await invokeNotebookLmIdentity(acct.tabId);
-        const account = idInfo?.account || idInfo?.gaiaId || "";
-        const email = idInfo?.email || acct.email || "";
+        const idInfo = await invokeNotebookLmIdentity(acct.tabId).catch(() => ({}));
+        const account = idInfo?.account || idInfo?.gaiaId || acct.account || "";
+        let email = idInfo?.email || acct.email || (acct.label?.includes("@") ? acct.label : "");
+        if (!email) {
+          const googleDisc = await refreshDiscovery(false, true).catch(() => null);
+          const g = googleDisc ? [...googleDisc.accounts.values()].find(x => x.account === account || (x.email || "").includes("@")) : null;
+          email = g?.email || (g?.label?.includes("@") ? g.label : "") || "";
+        }
         if (!account || !email) throw Error("Could not read Google account or email from tab");
         const all = await chrome.cookies.getAll({ domain: "google.com", name: "oauth_token" });
         const tok = all.find(c => c.value)?.value;
