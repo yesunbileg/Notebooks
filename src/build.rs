@@ -58,7 +58,7 @@ pub fn render(
     let mut header_links = Vec::<(String, String)>::new();
     let mut listing = String::new();
     {
-        let mut q = tx.prepare(match select {
+        let mut q = tx.prepare_cached(match select {
             Select::Pending => "SELECT mid,name,file_id FROM file_link WHERE cid=?1 AND part IS NULL ORDER BY mid,name,file_id",
             Select::Unsealed(_) => "SELECT mid,name,file_id FROM file_link f WHERE cid=?1 AND NOT EXISTS(SELECT 1 FROM nb_sealed s WHERE s.key=?2 AND s.kind='f' AND s.ref=json_array(f.mid,f.file_id,f.name)) ORDER BY mid,name,file_id",
         })?;
@@ -137,7 +137,7 @@ pub fn render(
         native_id: String,
     }
     let mut messages: Vec<PendingMsg> = {
-        let mut query = tx.prepare(match select {
+        let mut query = tx.prepare_cached(match select {
             Select::Pending => {
                 "SELECT role, at_ms, seq, model, effort, text, revision, id, native_id
                  FROM message WHERE conversation_id = ?1 AND part IS NULL
@@ -197,7 +197,7 @@ pub fn render(
     for (i, m) in messages.iter().enumerate() {
         last_idx_by_mid.insert(m.native_id.clone(), i);
     }
-    let mut branches = tx.prepare("SELECT child,parent FROM branch_edge WHERE conversation_id=?1 AND parent IN (SELECT parent FROM branch_edge WHERE conversation_id=?1 GROUP BY parent HAVING count(*)>1)")?;
+    let mut branches = tx.prepare_cached("SELECT child,parent FROM branch_edge WHERE conversation_id=?1 AND parent IN (SELECT parent FROM branch_edge WHERE conversation_id=?1 GROUP BY parent HAVING count(*)>1)")?;
     let forks = branches
         .query_map([key], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

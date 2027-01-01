@@ -1,20 +1,13 @@
 //! Compares the database with every file it names. Reads only.
 
-use crate::model::{Result, sha256_hex};
+use crate::model::{Result, sha256_file, sha256_hex};
 use crate::{files, store::Store};
-use rusqlite::params;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// `None` when the file holds exactly the recorded content.
 fn check(path: &Path, sha: &str) -> Option<String> {
-    let digest = || -> std::io::Result<String> {
-        let mut hash = Sha256::new();
-        std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
-        Ok(format!("{:x}", hash.finalize()))
-    };
-    match digest() {
+    match sha256_file(path) {
         Ok(actual) if actual == sha => None,
         Ok(_) => Some(format!("changed: {}", path.display())),
         Err(e) => Some(format!("unreadable: {}: {e}", path.display())),
@@ -88,7 +81,7 @@ pub fn run(store: &Store) -> Result<usize> {
 
     let mut parts = 0usize;
     let mut query = db.prepare("SELECT file_id, sha256 FROM part")?;
-    let mut rows = query.query(params![])?;
+    let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let path = data.join("outbox").join(format!("{id}.md"));

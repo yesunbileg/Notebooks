@@ -21,8 +21,7 @@ async function chatgpt(op, expected, id, envelope) {
     e?.name === "TypeError" ||
     /timed out|network|fetch/i.test(String(e?.message || e));
   async function fetchWithRetry(url, opts, label, retries = 2) {
-    let lastErr;
-    for (let attempt = 0; attempt <= retries; attempt++) {
+    for (let attempt = 0; ; attempt++) {
       try {
         const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
         if (isTransientStatus(r.status) && attempt < retries) {
@@ -33,13 +32,11 @@ async function chatgpt(op, expected, id, envelope) {
         }
         return r;
       } catch (e) {
-        lastErr = e;
         if (!isTransientErr(e) || attempt >= retries)
           throw Error("ChatGPT fetch failed (" + label + "): " + (e?.message || String(e)));
         await sleep(800 * Math.pow(2, attempt));
       }
     }
-    throw Error("ChatGPT fetch failed (" + label + "): " + (lastErr?.message || String(lastErr)));
   }
   const encode = blob =>
     new Promise((resolve, reject) => {
@@ -120,7 +117,6 @@ async function chatgpt(op, expected, id, envelope) {
     cache &&
     Date.now() - cache.at < SESSION_CACHE_TTL_MS &&
     (op === "identify" || cache.accountId === expected);
-  let s, key, userId, email;
   const makeHeaders = (tok, acct) => ({ Authorization: "Bearer " + tok, "chatgpt-account-id": acct });
   async function getRaw(path, hdrs) {
     const u = new URL(path, location.origin);
@@ -158,27 +154,16 @@ async function chatgpt(op, expected, id, envelope) {
     };
     return window.__notebooksChatgptAuth;
   }
-  if (cacheValid) {
-    key = cache.accountId;
-    userId = cache.userId;
-    email = cache.email;
-    s = { accessToken: cache.accessToken, account: { id: key }, user: { id: userId, email } };
-  } else {
-    const a = await refreshAuth();
-    key = a.accountId;
-    userId = a.userId;
-    email = a.email;
-    s = { accessToken: a.accessToken, account: { id: key }, user: { id: userId, email } };
-  }
-  let headers = makeHeaders(s.accessToken, key);
+  let auth = cacheValid ? cache : await refreshAuth();
+  const { accountId: key, userId, email } = auth;
+  let headers = makeHeaders(auth.accessToken, key);
   async function get(path) {
     let r = await getRaw(path, headers);
     if (r.status === 401 && cacheValid) {
       delete window.__notebooksChatgptAuth;
-      const a = await refreshAuth();
-      check(a.accountId === expected && a.userId === userId, "session-changed");
-      s = { accessToken: a.accessToken, account: { id: a.accountId }, user: { id: a.userId, email: a.email } };
-      headers = makeHeaders(s.accessToken, a.accountId);
+      auth = await refreshAuth();
+      check(auth.accountId === expected && auth.userId === userId, "session-changed");
+      headers = makeHeaders(auth.accessToken, auth.accountId);
       r = await getRaw(path, headers);
     }
     const u = new URL(path, location.origin);
@@ -208,19 +193,12 @@ async function chatgpt(op, expected, id, envelope) {
         content: m.content,
         updated_at: m.updated_at ?? m.last_updated ?? null,
       }));
-    const savedText = saved.length
-      ? saved
-          .map(
-            m =>
-              "[" +
-              m.id +
-              (m.status ? " " + m.status : "") +
-              (m.updated_at ? " " + m.updated_at : "") +
-              "]\n" +
-              m.content,
-          )
-          .join("\n\n")
-      : "";
+    const savedText = saved
+      .map(
+        m =>
+          "[" + m.id + (m.status ? " " + m.status : "") + (m.updated_at ? " " + m.updated_at : "") + "]\n" + m.content,
+      )
+      .join("\n\n");
     const ci = await get("/backend-api/user_system_messages");
     check(typeof ci.about_user_message === "string" && typeof ci.about_model_message === "string", "memory-ci-shape");
     const ciLines = [];

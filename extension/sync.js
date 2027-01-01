@@ -41,14 +41,7 @@ async function syncBatch({
   let job = await host({ op: "sync-state", ...page });
   let warning = "";
   if (restart || job.run === null) {
-    if (
-      service === "claude" ||
-      service === "claude_duet" ||
-      service === "chatgpt" ||
-      service === "chatgpt_dots" ||
-      service === "chatgpt_codex" ||
-      service === "gemini"
-    ) {
+    if (["claude", "claude_duet", "chatgpt", "chatgpt_dots", "chatgpt_codex", "gemini"].includes(service)) {
       try {
         const mem = await call("memory", account);
         if (mem?.op !== "memory" || mem.service !== service || mem.account !== account)
@@ -83,17 +76,7 @@ async function syncBatch({
   };
   const refDescriptor = ref => {
     const native_ref =
-      typeof ref?.native_ref === "string" && ref.native_ref
-        ? ref.native_ref
-        : typeof ref?.source_id === "string" && ref.source_id
-          ? ref.source_id
-          : typeof ref?.id === "string" && ref.id
-            ? ref.id
-            : typeof ref?.image === "string" && ref.image
-              ? ref.image
-              : typeof ref?.path === "string" && ref.path
-                ? ref.path
-                : "";
+      [ref?.native_ref, ref?.source_id, ref?.id, ref?.image, ref?.path].find(v => typeof v === "string" && v) || "";
     if (
       !native_ref ||
       typeof ref?.name !== "string" ||

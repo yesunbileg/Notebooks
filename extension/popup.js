@@ -1,7 +1,13 @@
-if (typeof chrome !== "undefined" && chrome.runtime?.getManifest && document.getElementById("version")) {
-  document.getElementById("version").textContent = "v" + chrome.runtime.getManifest().version;
-}
 const el = id => document.getElementById(id);
+if (typeof chrome !== "undefined" && chrome.runtime?.getManifest && el("version")) {
+  el("version").textContent = "v" + chrome.runtime.getManifest().version;
+}
+// Keeps the parallel-account input inside 1–16 and returns the value used.
+function readConcurrency() {
+  const value = Math.max(1, Math.min(16, Math.floor(Number(el("concurrency").value) || 4)));
+  el("concurrency").value = String(value);
+  return value;
+}
 const companies = {
   google: ["gemini", "ai_studio"],
   openai: ["chatgpt", "chatgpt_codex", "chatgpt_dots"],
@@ -194,15 +200,14 @@ async function refresh() {
       : notebookLmAccounts.length
         ? notebookLmAccounts.length + (notebookLmAccounts.length === 1 ? " NotebookLM tab available" : " NotebookLM tabs available")
         : "Open a signed-in NotebookLM tab, enable Incognito access for this extension if needed, then refresh." +
-          (notebookLmFailure ? "\\nNotebookLM detection: " + notebookLmFailure : "");
+          (notebookLmFailure ? "\nNotebookLM detection: " + notebookLmFailure : "");
     busy(false);
   }
 }
 async function startJob(type) {
   busy(true);
   const selectedKeys = selection().flatMap(g => g.entries.map(a => a.key));
-  const concurrency = Math.max(1, Math.min(16, Math.floor(Number(el("concurrency").value) || 4)));
-  el("concurrency").value = String(concurrency);
+  const concurrency = readConcurrency();
   try {
     const resp = await chrome.runtime.sendMessage({ type, selectedKeys, concurrency });
     if (!resp?.ok) throw Error(resp?.error || "Could not start sync");
@@ -225,9 +230,7 @@ for (const id of pickers) el(id).onchange = () => {
   busy(false);
 };
 el("concurrency").onchange = () => {
-  const c = Math.max(1, Math.min(16, Math.floor(Number(el("concurrency").value) || 4)));
-  el("concurrency").value = String(c);
-  chrome.runtime.sendMessage({ type: "set-concurrency", concurrency: c }).catch(() => {});
+  chrome.runtime.sendMessage({ type: "set-concurrency", concurrency: readConcurrency() }).catch(() => {});
 };
 el("sync").onclick = () => startJob("start");
 el("resume").onclick = () => startJob("resume");

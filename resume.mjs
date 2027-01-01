@@ -17,8 +17,8 @@ const svc = state.service || "chatgpt";
 const expected = state.expectedAccount;
 if (!expected || typeof expected !== "string")
   throw Error("expectedAccount is required for safe container/account binding");
-const prefix = hostMap[svc];
 if (!Object.hasOwn(hostMap, svc)) throw Error("Unsupported service: " + svc);
+const prefix = hostMap[svc];
 
 const providerCode = fs.readFileSync(scriptsDir + "/extension/" + svc + ".js", "utf8");
 const candidates = context.pages().filter(p => p.url().startsWith(prefix));
@@ -41,7 +41,7 @@ if (!boundPage) {
   throw Error("No open tab verified for " + svc + " account" + detail);
 }
 
-const manual = fs.readFileSync((state.scriptsDir || dir) + "/manual.mjs", "utf8");
+const manual = fs.readFileSync(scriptsDir + "/manual.mjs", "utf8");
 const maxBatches = Number.isInteger(state.maxBatches) && state.maxBatches > 0 ? state.maxBatches : 1;
 const runManual = new Function("context", "state", "console", "return (async () => {" + manual + "})();");
 

@@ -305,6 +305,41 @@ fn one_chat_one_note_then_skip_update_and_split() {
 }
 
 #[test]
+fn an_undated_chat_is_merged_whole_even_when_its_parts_changed_at_different_times() {
+    let (_box, mut store) = Sandbox::new("undated");
+    let mut fake = Fake::new(3, 5);
+    let long = "x".repeat(1_500);
+    chat(&mut store, "long", &[&long, &long], 1_000);
+    chat(&mut store, "b", &["bee"], 2_000);
+    store
+        .db
+        .execute("UPDATE message SET at_ms=?", [i64::MIN])
+        .unwrap();
+    let mut small = limits(3, 5);
+    // One note fits into a source, the two parts of "long" together do not.
+    small.source_words = 45;
+    publish(&mut store, &mut fake, small).unwrap();
+    // As after an append: only the second part of "long" was written again, after "b".
+    store
+        .db
+        .execute(
+            "UPDATE nb_note SET updated_ms=CASE WHEN title='Chat b' THEN 2 WHEN part=1 THEN 1 ELSE 3 END",
+            [],
+        )
+        .unwrap();
+
+    prove(&store);
+    chat(&mut store, "c", &["sea"], 3_000);
+    publish(&mut store, &mut fake, small).unwrap();
+    let source = &fake.books["nb"].sources[0].2;
+    assert!(
+        !source.contains("Chat long"),
+        "a part was merged without the rest of its chat"
+    );
+    assert!(source.contains("Chat b"));
+}
+
+#[test]
 fn memory_has_its_own_note() {
     let (_box, mut store) = Sandbox::new("memory");
     let mut fake = Fake::new(10, 5);

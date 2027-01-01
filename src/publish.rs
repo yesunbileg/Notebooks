@@ -235,15 +235,18 @@ impl<R: Remote> Publisher<'_, R> {
             .prepare("SELECT id,coalesce(snapshot,'[]'),coalesce(pending_sha,'') FROM nb_note WHERE notebook=? AND remote_id IS NULL")?
             .query_map([&self.notebook], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        if creating.is_empty() {
+            return Ok(());
+        }
+        let mut tracked: HashSet<String> = self
+            .store
+            .db
+            .prepare("SELECT remote_id FROM nb_note WHERE remote_id IS NOT NULL")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let empty = content_sha("");
         for (row, snapshot, pending) in creating {
             let before: HashSet<String> = serde_json::from_str(&snapshot)?;
-            let tracked: HashSet<String> = self
-                .store
-                .db
-                .prepare("SELECT remote_id FROM nb_note WHERE remote_id IS NOT NULL")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let empty = content_sha("");
             let orphan = self.live.iter().find(|(id, sha)| {
                 !before.contains(*id)
                     && !tracked.contains(*id)
@@ -255,6 +258,7 @@ impl<R: Remote> Publisher<'_, R> {
                         "UPDATE nb_note SET remote_id=? WHERE id=?",
                         params![id, row],
                     )?;
+                    tracked.insert(id.clone());
                 }
                 None => self.forget(row)?,
             }
@@ -458,11 +462,19 @@ impl<R: Remote> Publisher<'_, R> {
             .prepare(
                 "SELECT n.id,n.key,n.remote_id,n.title,n.sha,n.pending_sha FROM nb_note n
                  WHERE n.notebook=?1 AND n.key LIKE 'chat:%' AND n.key<>?2
-                 ORDER BY coalesce((SELECT nullif(max(at_ms),?3) FROM message
-                     WHERE conversation_id=CAST(substr(n.key,6) AS INTEGER)), n.updated_ms), n.key, n.part",
+                  ORDER BY coalesce((SELECT nullif(max(at_ms),?3) FROM message
+                      WHERE conversation_id=CAST(substr(n.key,6) AS INTEGER)),
+                      max(n.updated_ms) OVER (PARTITION BY n.key)), n.key, n.part",
             )?
             .query_map(params![self.notebook, current, i64::MIN], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?;
 

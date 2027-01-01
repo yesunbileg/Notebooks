@@ -13,43 +13,40 @@ importScripts(
   "notebooklm.js",
 );
 
+// Capabilities per service are defined once, in accounts.js.
 const PROVIDERS = {
   "claude.ai": [
-    { name: "Claude", key: "claude", func: claude, capabilities: { memory: true, files: true, fileBytes: true } },
+    { name: "Claude", key: "claude", func: claude },
     {
       name: "Claude Duet",
       key: "claude_duet",
       requiresContent: true,
       func: claude_duet,
-      capabilities: { memory: true, files: true, fileBytes: true },
     },
   ],
   "gemini.google.com": [
-    { name: "Gemini", key: "gemini", func: gemini, capabilities: { memory: true, files: false, fileBytes: false } },
+    { name: "Gemini", key: "gemini", func: gemini },
   ],
   "aistudio.google.com": [
     {
       name: "AI Studio",
       key: "ai_studio",
       func: ai_studio,
-      capabilities: { memory: false, files: false, fileBytes: false },
     },
   ],
   "chatgpt.com": [
-    { name: "ChatGPT", key: "chatgpt", func: chatgpt, capabilities: { memory: true, files: true, fileBytes: true } },
+    { name: "ChatGPT", key: "chatgpt", func: chatgpt },
     {
       name: "ChatGPT Dots",
       key: "chatgpt_dots",
       func: chatgpt_dots,
       requiresContent: true,
-      capabilities: { memory: true, files: false, fileBytes: false },
     },
     {
       name: "Codex Web",
       key: "chatgpt_codex",
       requiresContent: true,
       func: chatgpt_codex,
-      capabilities: { memory: true, files: false, fileBytes: false },
     },
   ],
 };

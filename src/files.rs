@@ -1,6 +1,6 @@
 //! Web files only. Browser verifies source length, native host verifies transport hash.
 use crate::{
-    model::{Result, sha256_hex},
+    model::{Result, sha256_file, sha256_hex},
     store::{Store, private_dir},
     time::stamp,
     web::field,
@@ -8,13 +8,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
 pub const MIGRATION:&str="BEGIN IMMEDIATE;
 CREATE TABLE web_file(id TEXT PRIMARY KEY,sha TEXT UNIQUE NOT NULL,name TEXT NOT NULL,at_ms INTEGER NOT NULL) WITHOUT ROWID;
@@ -73,24 +67,10 @@ fn reference(db: &rusqlite::Connection, v: &Value) -> Result<i64> {
 }
 
 fn file_digest(path: &Path, size: u64) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    if file.metadata()?.len() != size {
+    if fs::metadata(path)?.len() != size {
         return Err("file length mismatch".into());
     }
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-fn matches_file(path: &Path, sha: &str, size: u64) -> Result<bool> {
-    Ok(file_digest(path, size)? == sha)
+    Ok(sha256_file(path)?)
 }
 
 /// Removes orphaned `.partial` staging files older than `max_age`.
@@ -148,6 +128,9 @@ fn descriptor_sha(
     Ok(sha256_hex(&bytes))
 }
 
+/// `(descriptor sha, name, size, time, file id, sha, stored file name, stored file time)`
+type Receipt = (String, String, i64, i64, String, String, String, i64);
+
 /// Checks durable per-file receipts for a pending chat without trusting filenames or bare IDs.
 /// A ref is returned in `verified` only when descriptor hash, DB linkage, file length, and
 /// on-disk SHA-256 all match.
@@ -168,9 +151,7 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
     let mut verified = Vec::new();
     let mut pending = Vec::new();
     let Some(cid) = cid else {
-        for i in 0..refs.len() {
-            pending.push(i);
-        }
+        pending.extend(0..refs.len());
         return Ok(json!({"ok":true,"verified":verified,"pending":pending}));
     };
     let mut seen = std::collections::HashSet::new();
@@ -198,19 +179,21 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
             pending.push(index);
             continue;
         };
-        let row: Option<(String, String, i64, i64, String, String)> = store
+        let row: Option<Receipt> = store
             .db
             .query_row(
-                "SELECT r.descriptor_sha, r.name, r.size, r.at_ms, r.file_id, r.sha256
+                "SELECT r.descriptor_sha, r.name, r.size, r.at_ms, r.file_id, r.sha256, wf.name, wf.at_ms
                  FROM file_receipt r
                  JOIN web_file wf ON wf.id = r.file_id AND wf.sha = r.sha256
                  JOIN file_link fl ON fl.cid = ?1 AND fl.mid = r.mid AND fl.file_id = r.file_id AND fl.name = r.name
                  WHERE r.service = ?2 AND r.account = ?3 AND r.chat_id = ?4 AND r.mid = ?5 AND r.native_ref = ?6",
                 params![cid, service, account, chat_id, mid, native_ref],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+                },
             )
             .optional()?;
-        let Some((db_desc, db_name, db_size, db_at, file_id, db_sha)) = row else {
+        let Some((db_desc, db_name, db_size, db_at, file_id, db_sha, wf_name, wf_at)) = row else {
             pending.push(index);
             continue;
         };
@@ -218,18 +201,6 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
             pending.push(index);
             continue;
         }
-        let wf_meta: Option<(String, i64)> = store
-            .db
-            .query_row(
-                "SELECT name, at_ms FROM web_file WHERE id=?",
-                [&file_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((wf_name, wf_at)) = wf_meta else {
-            pending.push(index);
-            continue;
-        };
         let Ok(target) = leaf(&wf_name, &file_id, wf_at) else {
             pending.push(index);
             continue;
@@ -384,28 +355,12 @@ pub fn save_chunk(root: &Path, v: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn is_web_service(service: &str) -> bool {
-    matches!(
-        service,
-        "claude"
-            | "claude_duet"
-            | "gemini"
-            | "ai_studio"
-            | "chatgpt"
-            | "chatgpt_dots"
-            | "chatgpt_codex"
-    )
-}
-
 enum FileSource<'a> {
     Bytes(&'a [u8]),
     Staged(&'a Path),
 }
 
 fn publish(store: &mut Store, v: &Value, sha: &str, source: FileSource<'_>) -> Result<Value> {
-    if !is_web_service(field(v, "service")?) {
-        return Err("non-web service files are not allowed in Files".into());
-    }
     let name = field(v, "name")?;
     let at = v["at"].as_i64().ok_or("file date")?;
     let size = v["size"].as_u64().ok_or("file size")?;
@@ -481,7 +436,7 @@ fn publish(store: &mut Store, v: &Value, sha: &str, source: FileSource<'_>) -> R
                 fs::File::open(&dir)?.sync_all()?;
             }
         }
-    } else if !matches_file(&path, sha, size)? {
+    } else if file_digest(&path, size)? != sha {
         return Err("damaged file".into());
     }
     tx.execute(

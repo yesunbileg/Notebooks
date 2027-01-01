@@ -7,6 +7,7 @@ use crate::{agy, codex, memory, opencode};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -72,32 +73,32 @@ fn keep_raw(dir: &Path, name: &str, raw: &[u8]) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    if existing_len == raw.len() as u64 {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
-        let mut f = fs::File::open(&target)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        if hasher.finalize().as_slice() == Sha256::digest(raw).as_slice() {
-            return Ok(());
-        }
-    }
-    let old = fs::read(&target)?;
-    if old == raw {
+    if existing_len == raw.len() as u64 && same_bytes(&target, raw)? {
         return Ok(());
     }
+    let old = fs::read(&target)?;
     if !raw.starts_with(&old) {
         let kept = format!("{name}.{}", &sha256_hex(&old)[..12]);
         write_atomic(&dir.join(kept), &old)?;
     }
     write_atomic(&target, raw)
+}
+
+/// Compares a file with `raw` chunk by chunk: no second copy in memory, no hashing.
+fn same_bytes(path: &Path, mut raw: &[u8]) -> std::io::Result<bool> {
+    let mut reader = BufReader::with_capacity(65536, fs::File::open(path)?);
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(raw.is_empty());
+        }
+        let Some(rest) = raw.strip_prefix(chunk) else {
+            return Ok(false);
+        };
+        raw = rest;
+        let read = chunk.len();
+        reader.consume(read);
+    }
 }
 
 fn snapshot_name(roots: &[PathBuf], path: &Path) -> String {
@@ -119,21 +120,18 @@ fn snapshot_name(roots: &[PathBuf], path: &Path) -> String {
         .into_owned()
 }
 
+fn is_uuid(s: &[u8]) -> bool {
+    s.len() == 36
+        && s.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn extract_uuids(text: &str, out: &mut HashSet<String>) {
-    let bytes = text.as_bytes();
-    if bytes.len() < 36 {
-        return;
-    }
-    for i in 0..=bytes.len() - 36 {
-        let s = &bytes[i..i + 36];
-        if s[8] == b'-'
-            && s[13] == b'-'
-            && s[18] == b'-'
-            && s[23] == b'-'
-            && s.iter()
-                .enumerate()
-                .all(|(j, b)| matches!(j, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
-            && let Ok(uuid) = std::str::from_utf8(s)
+    for window in text.as_bytes().windows(36) {
+        if is_uuid(window)
+            && let Ok(uuid) = std::str::from_utf8(window)
         {
             out.insert(uuid.to_owned());
         }
@@ -193,12 +191,7 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
             if found.contains_key(id.as_str()) {
                 return false;
             }
-            if id.len() == 36
-                && id.as_bytes()[8] == b'-'
-                && id.as_bytes()[13] == b'-'
-                && id.as_bytes()[18] == b'-'
-                && id.as_bytes()[23] == b'-'
-            {
+            if is_uuid(id.as_bytes()) {
                 !name_uuids.contains(id.as_str())
             } else {
                 !names.iter().any(|name| name.contains(id.as_str()))
@@ -448,4 +441,33 @@ pub fn run(store: &mut Store) -> Result<usize> {
         c.new, c.changed, c.skipped, report.failed
     );
     Ok(report.failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_copies_follow_appends_and_keep_rewritten_originals() {
+        let dir = env::temp_dir().join(format!("nb-raw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        // Longer than one read buffer, so the comparison spans several chunks.
+        let first = vec![b'a'; 200_000];
+        keep_raw(&dir, "s.jsonl", &first).unwrap();
+        keep_raw(&dir, "s.jsonl", &first).unwrap();
+        let mut appended = first.clone();
+        appended.push(b'b');
+        keep_raw(&dir, "s.jsonl", &appended).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Same length, different last byte: a rewrite, so the old copy is kept.
+        let mut rewritten = appended.clone();
+        *rewritten.last_mut().unwrap() = b'c';
+        keep_raw(&dir, "s.jsonl", &rewritten).unwrap();
+        assert_eq!(fs::read(dir.join("s.jsonl")).unwrap(), rewritten);
+        let kept = format!("s.jsonl.{}", &sha256_hex(&appended)[..12]);
+        assert_eq!(fs::read(dir.join(kept)).unwrap(), appended);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

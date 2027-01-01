@@ -83,21 +83,23 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
         }
         let tx = s.db.transaction()?;
         // Reuse only acknowledged items with an explicit provider revision.
-        let previous = {
-            let mut q = tx.prepare("SELECT descriptor FROM web_sync_item i JOIN web_sync_run r ON i.run=r.id WHERE r.service=? AND r.account=? AND i.done=1")?;
-            q.query_map(params![service, account], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?
-        };
         // Many chats vanishing at once usually means a broken list or the wrong account.
         // Nothing is deleted from the archive; the user is only told.
-        let listed: Vec<String> = tx
-            .prepare("SELECT cid FROM web_sync_item i JOIN web_sync_run r ON i.run=r.id WHERE r.service=? AND r.account=?")?
-            .query_map(params![service, account], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let missing = listed
-            .iter()
-            .filter(|id| !seen.contains(id.as_str()))
-            .count();
+        let (mut previous, mut listed, mut missing) = (HashSet::new(), 0, 0);
+        {
+            let mut query = tx.prepare(
+                "SELECT i.cid,i.descriptor,i.done FROM web_sync_item i
+                 JOIN web_sync_run r ON i.run=r.id WHERE r.service=? AND r.account=?",
+            )?;
+            let mut rows = query.query(params![service, account])?;
+            while let Some(row) = rows.next()? {
+                listed += 1;
+                missing += usize::from(!seen.contains(row.get_ref(0)?.as_str()?));
+                if row.get(2)? {
+                    previous.insert(row.get::<_, String>(1)?);
+                }
+            }
+        }
         tx.execute(
             "DELETE FROM web_sync_run WHERE service=? AND account=?",
             params![service, account],
@@ -107,23 +109,25 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             params![service, account],
         )?;
         let run = tx.last_insert_rowid();
-        for (i, (cid, desc)) in descriptors.iter().enumerate() {
-            tx.execute(
+        {
+            let mut insert = tx.prepare(
                 "INSERT INTO web_sync_item(run,ordinal,cid,descriptor,done) VALUES(?,?,?,?,?)",
-                params![
+            )?;
+            for (i, (cid, desc)) in descriptors.iter().enumerate() {
+                insert.execute(params![
                     run,
                     i as i64,
                     cid,
                     desc,
                     previous.contains(desc)
                         && items[i]["revision"].as_str().is_some_and(|s| !s.is_empty())
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         let mut state = snapshot(&s.db, service, account, v)?;
-        if missing >= 10 && missing * 5 > listed.len() {
-            state["missing"] = json!({"missing":missing,"previous":listed.len()});
+        if missing >= 10 && missing * 5 > listed {
+            state["missing"] = json!({"missing":missing,"previous":listed});
         }
         return Ok(state);
     }
@@ -172,9 +176,9 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
         let _ =
             crate::files::cleanup_stale_incoming(root, std::time::Duration::from_secs(24 * 3600));
         let built = crate::build::run(&mut s)?;
+        // `prepared` is set only after the built parts are safely backed up.
         s.backup()?;
         s.db.execute("UPDATE web_sync_run SET prepared=1 WHERE id=?", [run])?;
-        s.backup()?;
         return Ok(json!({"ok":true,"built":built}));
     }
     Err("unknown checkpoint operation".into())

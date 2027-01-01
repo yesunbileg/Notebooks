@@ -1,8 +1,6 @@
 // NotebookLM is its own account source. Never infer its identity from Gemini or AI Studio.
 function isNotebookLmAccountId(value) {
-  return typeof value === "string" &&
-    value.length === 21 &&
-    [...value].every(char => char >= "0" && char <= "9");
+  return typeof value === "string" && /^\d{21}$/.test(value);
 }
 
 function notebookLmPageIdentity() {
@@ -10,9 +8,7 @@ function notebookLmPageIdentity() {
   // so every dependency must be inside this function.
   const data = window.WIZ_global_data;
   const account = data?.S06Grb;
-  const valid = typeof account === "string" &&
-    account.length === 21 &&
-    [...account].every(char => char >= "0" && char <= "9");
+  const valid = typeof account === "string" && /^\d{21}$/.test(account);
   if (!valid || data?.W3Yyqf !== account) {
     throw Error("NotebookLM account identity is unavailable or unverified");
   }

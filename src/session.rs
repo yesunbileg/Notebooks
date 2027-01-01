@@ -96,20 +96,25 @@ impl Jar {
     }
 
     /// Applies one `Set-Cookie` value, so rotated cookies survive the run.
-    pub fn apply(&mut self, set_cookie: &str) {
+    /// Returns whether this value changed the jar.
+    pub fn apply(&mut self, set_cookie: &str) -> bool {
         let Some((name, value)) = set_cookie.split(';').next().unwrap_or("").split_once('=') else {
-            return;
+            return false;
         };
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() {
-            return;
+            return false;
         }
-        if value.is_empty() {
-            self.changed |= self.cookies.remove(name).is_some();
+        let changed = if value.is_empty() {
+            self.cookies.remove(name).is_some()
         } else if self.cookies.get(name).map(String::as_str) != Some(value) {
             self.cookies.insert(name.to_owned(), value.to_owned());
-            self.changed = true;
-        }
+            true
+        } else {
+            false
+        };
+        self.changed |= changed;
+        changed
     }
 }
 
@@ -121,10 +126,11 @@ mod tests {
     fn jar_keeps_values_and_applies_rotation() {
         let mut jar = Jar::parse("SID=a=b; HSID=c\n");
         assert_eq!(jar.header(), "HSID=c; SID=a=b");
-        jar.apply("HSID=c; Path=/");
+        assert!(!jar.apply("HSID=c; Path=/"));
         assert!(!jar.changed);
-        jar.apply("HSID=d; Path=/; Secure");
-        jar.apply("SID=; Max-Age=0");
+        assert!(jar.apply("HSID=d; Path=/; Secure"));
+        // A later rotation is still reported after the jar has already changed.
+        assert!(jar.apply("SID=; Max-Age=0"));
         assert_eq!(jar.header(), "HSID=d");
         assert!(jar.changed);
     }

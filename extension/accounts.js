@@ -449,6 +449,24 @@ async function runBoundedPool(entries, concurrency, worker) {
   await Promise.all(runners);
 }
 
+// The selected accounts, alternating between services so one service does not hold every slot.
+function buildQueue(accounts, selected) {
+  if (selected && !accounts.has(selected)) throw Error("Unknown account selection");
+  return interleaveByService([...accounts].filter(([key]) => !selected || selected === key));
+}
+
+// Every state update names the account it belongs to.
+function accountReporter(onAccountState) {
+  return (key, entry, state) =>
+    onAccountState(key, {
+      key,
+      service: entry.provider.key,
+      account: entry.account,
+      label: entry.label || "",
+      ...state,
+    });
+}
+
 async function syncAccounts({
   accounts,
   selected = "",
@@ -464,27 +482,17 @@ async function syncAccounts({
   signal = null,
   cooldowns = null,
 }) {
-  if (selected && !accounts.has(selected)) throw Error("Unknown account selection");
-  const rawQueue = [];
-  for (const [key, entry] of accounts) {
-    if (selected && selected !== key) continue;
-    rawQueue.push([key, entry]);
-  }
-  const queue = interleaveByService(rawQueue);
+  const queue = buildQueue(accounts, selected);
+  const report = accountReporter(onAccountState);
 
   const results = [];
   const totals = { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
-  const activeKeys = new Set();
   const limiters = new Map();
   const fileSem = createSemaphore(clampConcurrency(fileConcurrency, DEFAULT_FILE_CONCURRENCY));
   const effectiveConcurrency = clampConcurrency(concurrency, DEFAULT_CONCURRENCY);
 
   for (const [key, entry] of queue) {
-    onAccountState(key, {
-      key,
-      service: entry.provider.key,
-      account: entry.account,
-      label: entry.label || "",
+    report(key, entry, {
       status: "queued",
       done: 0,
       total: 0,
@@ -495,30 +503,19 @@ async function syncAccounts({
   await runBoundedPool(queue, effectiveConcurrency, async ([key, entry]) => {
     if (signal?.aborted) {
       results.push({ key, ok: false, error: "Cancelled" });
-      onAccountState(key, {
-        key,
-        service: entry.provider.key,
-        account: entry.account,
-        label: entry.label || "",
+      report(key, entry, {
         status: "cancelled",
         error: "Cancelled",
       });
       return;
     }
-    if (activeKeys.has(key)) return;
-    activeKeys.add(key);
-
     const limiter = getServiceLimiter(limiters, entry.provider.key, serviceLimits);
     const taintedTabs = new Set();
     const accTotals = { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
     let restart = !resume;
     let lastReport = { total: 0, done: 0, new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
 
-    onAccountState(key, {
-      key,
-      service: entry.provider.key,
-      account: entry.account,
-      label: entry.label || "",
+    report(key, entry, {
       status: "running",
       done: 0,
       total: 0,
@@ -531,7 +528,7 @@ async function syncAccounts({
       if (pausedUntil) throw Error(cooldownMessage(pausedUntil));
       do {
         if (signal?.aborted) throw Error("Cancelled");
-        const report = await syncBatch({
+        const batch = await syncBatch({
           service: entry.provider.key,
           account: entry.account,
           invoke: (...a) => boundInvoke(entry, invoke, ...a, taintedTabs),
@@ -544,11 +541,7 @@ async function syncAccounts({
           rateLimit: (fn, op) => limiter.run(fn, op),
           progress: r => {
             lastReport = r;
-            onAccountState(key, {
-              key,
-              service: entry.provider.key,
-              account: entry.account,
-              label: entry.label || "",
+            report(key, entry, {
               status: "running",
               done: r.done || 0,
               total: r.total || 0,
@@ -561,22 +554,18 @@ async function syncAccounts({
           },
         });
         for (const k in totals) {
-          const delta = Number(report[k]) || 0;
+          const delta = Number(batch[k]) || 0;
           totals[k] += delta;
           accTotals[k] += delta;
         }
-        lastReport = report;
+        lastReport = batch;
         restart = false;
       } while (!lastReport.prepared);
       if (failures.memory) throw Error("Chats prepared. Memory sync failed: " + failures.memory);
       cooldowns?.clear(key);
 
       results.push({ key, ok: true, totals: accTotals });
-      onAccountState(key, {
-        key,
-        service: entry.provider.key,
-        account: entry.account,
-        label: entry.label || "",
+      report(key, entry, {
         status: "done",
         done: lastReport.done || lastReport.total || 0,
         total: lastReport.total || 0,
@@ -588,18 +577,12 @@ async function syncAccounts({
       if (isRateLimitError(err) && !cooldowns?.until(key)) cooldowns?.start(key, err);
       const errorMsg = err?.message || "Sync failed";
       results.push({ key, ok: false, error: errorMsg });
-      onAccountState(key, {
-        key,
-        service: entry.provider.key,
-        account: entry.account,
-        label: entry.label || "",
+      report(key, entry, {
         status: "error",
         done: lastReport.done || 0,
         total: lastReport.total || 0,
         error: errorMsg,
       });
-    } finally {
-      activeKeys.delete(key);
     }
   });
 
@@ -619,25 +602,15 @@ async function syncMemoryAccounts({
   signal = null,
   cooldowns = null,
 }) {
-  if (selected && !accounts.has(selected)) throw Error("Unknown account selection");
-  const rawQueue = [];
-  for (const [key, entry] of accounts) {
-    if (selected && selected !== key) continue;
-    rawQueue.push([key, entry]);
-  }
-  const queue = interleaveByService(rawQueue);
+  const queue = buildQueue(accounts, selected);
+  const report = accountReporter(onAccountState);
 
   const results = [];
-  const activeKeys = new Set();
   const limiters = new Map();
   const effectiveConcurrency = clampConcurrency(concurrency, DEFAULT_CONCURRENCY);
 
   for (const [key, entry] of queue) {
-    onAccountState(key, {
-      key,
-      service: entry.provider.key,
-      account: entry.account,
-      label: entry.label || "",
+    report(key, entry, {
       status: "queued",
       error: null,
     });
@@ -648,32 +621,20 @@ async function syncMemoryAccounts({
       results.push({ key, ok: false, error: "Cancelled" });
       return;
     }
-    if (activeKeys.has(key)) return;
-    activeKeys.add(key);
-
     const caps = getCapabilities(entry.provider);
     if (!caps.memory) {
       const reason = "Memory sync is not verified for " + entry.provider.key;
       results.push({ key, ok: false, unsupported: true, error: reason });
-      onAccountState(key, {
-        key,
-        service: entry.provider.key,
-        account: entry.account,
-        label: entry.label || "",
+      report(key, entry, {
         status: "unsupported",
         error: reason,
       });
-      activeKeys.delete(key);
       return;
     }
 
     const limiter = getServiceLimiter(limiters, entry.provider.key, serviceLimits);
     const taintedTabs = new Set();
-    onAccountState(key, {
-      key,
-      service: entry.provider.key,
-      account: entry.account,
-      label: entry.label || "",
+    report(key, entry, {
       status: "running",
       error: null,
     });
@@ -692,11 +653,7 @@ async function syncMemoryAccounts({
       if (res?.ok !== true)
         throw Error(res?.error ? "Native host rejected memory: " + res.error : "Native host rejected memory");
       results.push({ key, ok: true, revisions: res.revisions || 0, parts: res.parts || 0 });
-      onAccountState(key, {
-        key,
-        service: entry.provider.key,
-        account: entry.account,
-        label: entry.label || "",
+      report(key, entry, {
         status: "done",
         revisions: res.revisions || 0,
         parts: res.parts || 0,
@@ -706,16 +663,10 @@ async function syncMemoryAccounts({
       if (isRateLimitError(err) && !cooldowns?.until(key)) cooldowns?.start(key, err);
       const errorMsg = err?.message || "Memory sync failed";
       results.push({ key, ok: false, error: errorMsg });
-      onAccountState(key, {
-        key,
-        service: entry.provider.key,
-        account: entry.account,
-        label: entry.label || "",
+      report(key, entry, {
         status: "error",
         error: errorMsg,
       });
-    } finally {
-      activeKeys.delete(key);
     }
   });
 

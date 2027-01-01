@@ -123,7 +123,9 @@ pub fn parse_response(text: &str, method: &str) -> Result<Value> {
                 } else {
                     String::new()
                 };
-                return Err(format!("{method} rejected by NotebookLM (status {code}){detail}").into());
+                return Err(
+                    format!("{method} rejected by NotebookLM (status {code}){detail}").into(),
+                );
             }
             return Ok(Value::Null);
         }
@@ -242,12 +244,19 @@ impl Direct {
         }
     }
 
-    fn read(&mut self, mut response: ureq::http::Response<ureq::Body>) -> Result<String> {
+    /// Applies every `Set-Cookie` header and reports whether any cookie changed.
+    fn absorb_cookies(&mut self, response: &ureq::http::Response<ureq::Body>) -> bool {
+        let mut changed = false;
         for value in response.headers().get_all("set-cookie") {
             if let Ok(value) = value.to_str() {
-                self.jar.apply(value);
+                changed |= self.jar.apply(value);
             }
         }
+        changed
+    }
+
+    fn read(&mut self, mut response: ureq::http::Response<ureq::Body>) -> Result<String> {
+        self.absorb_cookies(&response);
         let status = response.status();
         if status.is_redirection() {
             return Err("NotebookLM session expired".into());
@@ -268,24 +277,20 @@ impl Direct {
         if self.origin != ORIGIN {
             return Ok(false);
         }
-        let before = self.jar.header();
         let response = self
             .agent
             .post(ROTATE_URL)
-            .header("cookie", &before)
+            .header("cookie", self.jar.header())
             .header("content-type", "application/json")
             .send(r#"[000,"-0000000000000000000"]"#)
             .map_err(|_| "RotateCookies request failed")?;
-        let mut rotated = false;
-        for value in response.headers().get_all("set-cookie") {
-            if let Ok(value) = value.to_str() {
-                let prev = self.jar.changed;
-                self.jar.apply(value);
-                rotated |= self.jar.changed != prev;
-            }
-        }
         self.last_rotate = Instant::now();
-        if rotated && self.jar.header() != before {
+        // A refused request must never change, let alone persist, the stored session.
+        if !response.status().is_success() {
+            return Ok(false);
+        }
+        let rotated = self.absorb_cookies(&response);
+        if rotated {
             self.verified_rpc = true;
             let _ = session::store_cookies(&self.account, &self.jar.header());
         }

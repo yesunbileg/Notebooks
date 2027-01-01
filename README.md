@@ -12,3 +12,14 @@ Archive your AI conversations and memory locally, and prepare them for NotebookL
 [Detailed documentation](docs/README-full.md)
 
 [User Requirements](docs/USER-REQUIREMENTS.md)
+
+## Development
+
+The Node tests drive the release binary, so build it first.
+
+```sh
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+node --test tests/*.mjs
+```

@@ -2,6 +2,8 @@
 
 use sha2::{Digest, Sha256};
 use std::error::Error;
+use std::fs::File;
+use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -54,14 +56,22 @@ impl Role {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Digest of a file, read in chunks.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// One line, at most 80 characters.
 pub fn title_from(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    line.chars().take(80).collect()
+    // Lazy: a very long message is only read up to the title length.
+    text.split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(80)
+        .collect()
 }

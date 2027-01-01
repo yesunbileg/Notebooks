@@ -164,10 +164,10 @@ async function ai_studio(op, expected, id, envelope) {
     // Drive chunks have no stable index after deletion or reordering.
     const identity = JSON.stringify([role, toMs(ch[32]), text, driveImg, driveFile]);
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
-    const key = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
-    const ordinal = occurrences.get(key) || 0;
-    occurrences.set(key, ordinal + 1);
-    const mid = "ch_" + key + "_" + ordinal;
+    const hex = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+    const ordinal = occurrences.get(hex) || 0;
+    occurrences.set(hex, ordinal + 1);
+    const mid = "ch_" + hex + "_" + ordinal;
     const msg = { id: mid, role, at, text };
     if (prevId) msg.parent = prevId;
     if (role === "assistant" && model) msg.model = model;
