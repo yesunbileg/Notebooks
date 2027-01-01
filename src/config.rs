@@ -12,7 +12,7 @@ use crate::{
     store::{Store, private_dir},
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -70,7 +70,14 @@ impl Plan {
 pub struct Account {
     pub label: String,
     pub plan: Plan,
+    /// Lower caps than the plan's; publication never exceeds the plan.
+    pub notes: Option<usize>,
+    pub sources: Option<usize>,
 }
+
+/// Accounts the extension handles at once unless the app says otherwise.
+pub const DEFAULT_PARALLEL: u8 = 4;
+pub const MAX_PARALLEL: u8 = 16;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Config {
@@ -79,6 +86,10 @@ pub struct Config {
     /// Newest chats that are always notes; `usize::MAX` means "all".
     pub recent_notes: Option<usize>,
     pub accounts: BTreeMap<String, Account>,
+    /// `service:account` pairs that are not synced.
+    pub skip: BTreeSet<String>,
+    /// Accounts the browser extension syncs at once.
+    pub parallel: Option<u8>,
 }
 
 /// Where the archive folder came from.
@@ -87,6 +98,18 @@ pub enum Origin {
     Environment,
     ConfigFile,
     Default,
+}
+
+/// An optional positive number.
+fn limit(v: &Value) -> Result<Option<usize>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .map(Some)
+        .ok_or_else(|| "a limit must be a positive number".into())
 }
 
 fn user_home() -> Result<PathBuf> {
@@ -109,7 +132,24 @@ fn file() -> Result<PathBuf> {
     Ok(dir()?.join("config.json"))
 }
 
+fn skip_key(service: &str, account: &str) -> String {
+    format!("{service}:{account}")
+}
+
 impl Config {
+    pub fn skips(&self, service: &str, account: &str) -> bool {
+        !self.skip.is_empty() && self.skip.contains(&skip_key(service, account))
+    }
+
+    pub fn set_skipped(&mut self, service: &str, account: &str, skipped: bool) {
+        let key = skip_key(service, account);
+        if skipped {
+            self.skip.insert(key);
+        } else {
+            self.skip.remove(&key);
+        }
+    }
+
     pub fn load() -> Result<Self> {
         Self::read(&file()?)
     }
@@ -137,6 +177,8 @@ impl Config {
                 Account {
                     label: a["label"].as_str().unwrap_or_default().to_owned(),
                     plan: a["plan"].as_str().map_or(Ok(Plan::Free), Plan::parse)?,
+                    notes: limit(&a["notes"])?,
+                    sources: limit(&a["sources"])?,
                 },
             );
         }
@@ -158,6 +200,15 @@ impl Config {
             default_account: text("default_account").map(str::to_owned),
             recent_notes,
             accounts,
+            skip: v["skip"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
+            parallel: v["parallel"]
+                .as_u64()
+                .map(|n| n.clamp(1, u64::from(MAX_PARALLEL)) as u8),
         })
     }
 
@@ -165,7 +216,16 @@ impl Config {
         let accounts: Map<String, Value> = self
             .accounts
             .iter()
-            .map(|(id, a)| (id.clone(), json!({"label": a.label, "plan": a.plan.key()})))
+            .map(|(id, a)| {
+                let mut v = json!({"label": a.label, "plan": a.plan.key()});
+                if let Some(n) = a.notes {
+                    v["notes"] = json!(n);
+                }
+                if let Some(n) = a.sources {
+                    v["sources"] = json!(n);
+                }
+                (id.clone(), v)
+            })
             .collect();
         let recent = self.recent_notes.map(|n| {
             if n == usize::MAX {
@@ -179,6 +239,8 @@ impl Config {
             "default_account": self.default_account,
             "recent_notes": recent,
             "accounts": accounts,
+            "skip": self.skip,
+            "parallel": self.parallel,
         })
     }
 
@@ -216,7 +278,9 @@ impl Config {
     pub fn limits(&self, account: Option<&str>) -> Result<Limits> {
         let mut limits = Limits::default();
         if let Some(a) = account.and_then(|id| self.accounts.get(id)) {
-            (limits.notes, limits.sources) = a.plan.limits();
+            let (notes, sources) = a.plan.limits();
+            limits.notes = a.notes.map_or(notes, |n| n.min(notes));
+            limits.sources = a.sources.map_or(sources, |n| n.min(sources));
         }
         if let Some(n) = self.recent_notes {
             limits.recent_notes = n;
@@ -276,12 +340,16 @@ mod tests {
             default_account: Some("1".repeat(21)),
             recent_notes: Some(usize::MAX),
             accounts: BTreeMap::new(),
+            skip: BTreeSet::from(["codex:local".to_owned()]),
+            parallel: Some(6),
         };
         config.accounts.insert(
             "1".repeat(21),
             Account {
                 label: "work".into(),
                 plan: Plan::Pro,
+                notes: Some(400),
+                sources: None,
             },
         );
         assert_eq!(Config::from_json(&config.to_json()).unwrap(), config);
@@ -300,11 +368,19 @@ mod tests {
             Account {
                 label: String::new(),
                 plan: Plan::Ultra30,
+                ..Default::default()
             },
         );
         let limits = config.limits(Some(&"2".repeat(21))).unwrap();
         assert_eq!((limits.notes, limits.sources), (600, 600));
         assert_eq!(config.limits(None).unwrap().sources, 50);
+        // An override lowers a plan's limit and never raises it.
+        let account = config.accounts.get_mut(&"2".repeat(21)).unwrap();
+        (account.notes, account.sources) = (Some(10), Some(9000));
+        let limits = config.limits(Some(&"2".repeat(21))).unwrap();
+        assert_eq!((limits.notes, limits.sources), (10, 600));
+        config.set_skipped("agy", "local", true);
+        assert!(config.skips("agy", "local") && !config.skips("codex", "local"));
         assert!(absolute("relative/dir").is_err());
         assert!(absolute("~/Memory").unwrap().ends_with("Memory"));
     }

@@ -1,5 +1,6 @@
 //! Native messaging input. The browser sends only normalized visible data.
 use crate::{
+    config::{Config, MAX_PARALLEL},
     model::{Conversation, Message, Result, Role},
     store::Store,
 };
@@ -12,14 +13,26 @@ pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     if v["version"] == 1 && v["op"] == "notebook-status" {
-        return crate::publish::status(root);
+        let mut status = crate::publish::status(root)?;
+        if let Some(n) = Config::load()?.parallel {
+            status["parallelAccounts"] = json!(n);
+        }
+        return Ok(status);
+    }
+    if v["version"] == 1 && v["op"] == "set-parallel" {
+        let n = v["value"]
+            .as_u64()
+            .filter(|n| (1..=u64::from(MAX_PARALLEL)).contains(n))
+            .ok_or("invalid value")?;
+        Config::update(|c| c.parallel = Some(n as u8))?;
+        return Ok(json!({"ok":true}));
     }
     if v["version"] == 1 && v["op"] == "google-session-store" {
         let account = field(v, "account")?;
         crate::session::store_cookies(account, field(v, "cookies")?)?;
         crate::keepalive::forget(account);
         // Listed in the app from now on. The session itself is already saved.
-        let _ = crate::config::Config::update(|c| {
+        let _ = Config::update(|c| {
             c.accounts.entry(account.to_owned()).or_default();
             c.default_account.get_or_insert_with(|| account.to_owned());
         });
@@ -37,6 +50,12 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     };
     if v["version"] != 1 {
         return Err("unsupported data".into());
+    }
+    // Switched off in the app: nothing of this account is written.
+    if let Some(account) = v["account"].as_str()
+        && Config::load()?.skips(service, account)
+    {
+        return Err("account is skipped in the Notebooks app".into());
     }
     if v["op"].as_str().is_some_and(|s| s.starts_with("sync-")) {
         return crate::checkpoint::handle(root, v, service);

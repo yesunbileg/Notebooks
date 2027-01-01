@@ -4,6 +4,7 @@ pub mod agy;
 pub mod browser;
 pub mod build;
 pub mod checkpoint;
+pub mod clean;
 pub mod codex;
 pub mod config;
 pub mod control;

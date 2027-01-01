@@ -277,6 +277,20 @@ async function loadCooldowns() {
   return createCooldowns(state, next => chrome.storage.local.set({ [COOLDOWN_KEY]: next }).catch(() => {}));
 }
 
+// The desktop app and this popup share one "parallel accounts" number, kept by the host.
+async function adoptAppConcurrency() {
+  try {
+    const host = await sendNative({ version: 1, op: "notebook-status" });
+    if (Number.isInteger(host?.parallelAccounts)) {
+      currentState.concurrency = clampConcurrency(host.parallelAccounts, DEFAULT_CONCURRENCY);
+      await chrome.storage.local.set({ [CONCURRENCY_KEY]: currentState.concurrency });
+    }
+  } catch {}
+  finally {
+    if (!runningPromise) closeNativeWhenIdle();
+  }
+}
+
 // Capacity is informational only. Never query a Google tab for publication state.
 async function fetchNotebookLmStatus() {
   // `notebooks publish` records the fill level in the archive.
@@ -447,6 +461,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg.type === "refresh") {
       await hydrateState();
+      if (!runningPromise) await adoptAppConcurrency();
       const [discovery, notebookLm] = await Promise.all([
         refreshDiscovery(msg.includeExperimental === true, msg.cached !== true),
         refreshNotebookLmDiscovery(),
@@ -497,6 +512,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const c = clampConcurrency(msg.concurrency, DEFAULT_CONCURRENCY);
       await chrome.storage.local.set({ [CONCURRENCY_KEY]: c });
       currentState.concurrency = c;
+      // Best effort: an older or missing host keeps the browser's own value.
+      await sendNative({ version: 1, op: "set-parallel", value: c }).catch(() => {});
+      if (!runningPromise) closeNativeWhenIdle();
       broadcast(currentState);
       sendResponse({ ok: true, concurrency: c });
       return;

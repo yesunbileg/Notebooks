@@ -573,20 +573,30 @@ fn backup_is_stale(store: &Store) -> bool {
             .is_some_and(|at| at >= backup)
 }
 
-/// Returns the number of failures.
+/// The local tools this command reads.
+pub const LOCAL: [&str; 3] = ["codex", "agy", "opencode"];
+
+/// Syncs every local tool. Returns the number of failures.
 pub fn run(store: &mut Store) -> Result<usize> {
+    run_only(store, &LOCAL)
+}
+
+/// Syncs the named tools only. Returns the number of failures.
+pub fn run_only(store: &mut Store, tools: &[&str]) -> Result<usize> {
     let mut report = Report::default();
     // One fsync at the end instead of one per conversation. A power loss in between can
     // only drop the newest commits, which the untouched source files provide again.
     store.db.execute_batch("PRAGMA synchronous = NORMAL")?;
-    if let Err(e) = sync_codex(store, &mut report) {
-        report.fail("codex", e);
-    }
-    if let Err(e) = sync_agy(store, &mut report) {
-        report.fail("agy", e);
-    }
-    if let Err(e) = sync_opencode(store, &mut report) {
-        report.fail("opencode", e);
+    type Tool = fn(&mut Store, &mut Report) -> Result<()>;
+    for (name, tool) in LOCAL
+        .into_iter()
+        .zip([sync_codex as Tool, sync_agy, sync_opencode])
+    {
+        if tools.contains(&name)
+            && let Err(e) = tool(store, &mut report)
+        {
+            report.fail(name, e);
+        }
     }
     store.db.execute_batch("PRAGMA synchronous = FULL")?;
     let busy: i64 = store

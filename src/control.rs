@@ -129,3 +129,174 @@ pub fn accounts(config: &Config, root: &Path) -> Result<Vec<Known>> {
         .map(|(id, email)| Known { id, email })
         .collect())
 }
+
+/// One `(service, account)` of the archive.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Tally {
+    pub service: String,
+    pub account: String,
+    pub chats: i64,
+    /// Chats not in a local part yet, plus chats a web sync has listed but not fetched.
+    pub pending: i64,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Title {
+    pub service: String,
+    pub account: String,
+    pub title: String,
+}
+
+/// What the app shows beyond the totals of [`Overview`].
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Archive {
+    pub tallies: Vec<Tally>,
+    pub parts: i64,
+    pub files: i64,
+    /// "Summ of …" notebooks made by rollovers.
+    pub summaries: i64,
+    /// Newest first.
+    pub titles: Vec<Title>,
+}
+
+/// Calls `row` for each result. A table that an older archive lacks yields nothing.
+fn each(db: &Connection, sql: &str, mut row: impl FnMut(&rusqlite::Row) -> rusqlite::Result<()>) {
+    let Ok(mut query) = db.prepare(sql) else {
+        return;
+    };
+    let Ok(mut rows) = query.query([]) else {
+        return;
+    };
+    while let Ok(Some(r)) = rows.next() {
+        if row(r).is_err() {
+            return;
+        }
+    }
+}
+
+pub fn archive(root: &Path) -> Archive {
+    let Some(db) = open(root) else {
+        return Archive::default();
+    };
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let mut tallies: BTreeMap<(String, String), Tally> = BTreeMap::new();
+    let mut tally = |service: String, account: String, set: &dyn Fn(&mut Tally)| {
+        let entry = tallies
+            .entry((service.clone(), account.clone()))
+            .or_insert_with(|| Tally {
+                service,
+                account,
+                ..Default::default()
+            });
+        set(entry);
+    };
+    each(
+        &db,
+        "SELECT service,account,count(*) FROM conversation GROUP BY 1,2",
+        |r| {
+            let n = r.get(2)?;
+            tally(r.get(0)?, r.get(1)?, &|t| t.chats = n);
+            Ok(())
+        },
+    );
+    // UNION counts a chat once even when both conditions hold.
+    const UNBUILT: &str = "SELECT c.service,c.account,c.native_id FROM conversation c
+        WHERE c.id IN (SELECT conversation_id FROM message WHERE part IS NULL)";
+    const UNFETCHED: &str = "SELECT r.service,r.account,i.cid FROM web_sync_item i
+        JOIN web_sync_run r ON r.id=i.run WHERE i.done=0";
+    each(
+        &db,
+        &format!("SELECT service,account,count(*) FROM ({UNBUILT} UNION {UNFETCHED}) GROUP BY 1,2"),
+        |r| {
+            let n = r.get(2)?;
+            tally(r.get(0)?, r.get(1)?, &|t| t.pending = n);
+            Ok(())
+        },
+    );
+    each(
+        &db,
+        "SELECT service,account,email FROM account_email",
+        |r| {
+            let email: String = r.get(2)?;
+            tally(r.get(0)?, r.get(1)?, &|t| t.email = Some(email.clone()));
+            Ok(())
+        },
+    );
+    let mut titles = Vec::new();
+    each(
+        &db,
+        "SELECT service,account,title FROM conversation ORDER BY id DESC",
+        |r| {
+            titles.push(Title {
+                service: r.get(0)?,
+                account: r.get(1)?,
+                title: r.get(2)?,
+            });
+            Ok(())
+        },
+    );
+    Archive {
+        tallies: tallies.into_values().collect(),
+        parts: count("SELECT count(*) FROM part"),
+        files: count("SELECT count(*) FROM web_file"),
+        summaries: count("SELECT count(*) FROM nb_notebook WHERE title LIKE 'Summ of %'"),
+        titles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Conversation, Message, Role};
+    use crate::store::Store;
+
+    #[test]
+    fn tallies_count_chats_and_pending_work_per_account() {
+        let root = std::env::temp_dir().join(format!("nb-tally-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(archive(&root), Archive::default());
+        let mut store = Store::setup(&root).unwrap();
+        store
+            .save(&Conversation {
+                service: "claude",
+                account: "a".into(),
+                id: "1".into(),
+                title: "Hello".into(),
+                messages: vec![Message {
+                    id: "m".into(),
+                    role: Role::User,
+                    at_ms: 0,
+                    model: None,
+                    effort: None,
+                    text: "hi".into(),
+                }],
+            })
+            .unwrap();
+        // One listed chat is already stored (counted once), one is not fetched yet.
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO account_email VALUES('claude','a','a@example.com');
+                 INSERT INTO web_sync_run(id,service,account) VALUES(1,'claude','a');
+                 INSERT INTO web_sync_item VALUES(1,0,'1','\"1\"',0),(1,1,'2','\"2\"',0);",
+            )
+            .unwrap();
+        let seen = archive(&root);
+        assert_eq!(
+            seen.tallies,
+            [Tally {
+                service: "claude".into(),
+                account: "a".into(),
+                chats: 1,
+                pending: 2,
+                email: Some("a@example.com".into()),
+            }]
+        );
+        assert_eq!(seen.titles[0].title, "Hello");
+        crate::build::run(&mut store).unwrap();
+        // The unfinished web run still holds both back.
+        assert_eq!(archive(&root).tallies[0].pending, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

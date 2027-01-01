@@ -3,12 +3,14 @@ use notebooks::model::Result;
 use notebooks::nblm::{self, Remote};
 use notebooks::store::Store;
 use notebooks::{
-    browser, build, control, keepalive, menu, probe, publish, session, summ, sync, verify, web,
+    browser, build, clean, control, keepalive, menu, probe, publish, session, summ, sync, verify,
+    web,
 };
 use std::env;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: notebooks <menu|setup|sync|build|status|verify|plan|summ>
+const USAGE: &str = "usage: notebooks <menu|setup|sync|build|status|verify|plan|summ|backup|clean>
+       notebooks sync [codex|agy|opencode]
        notebooks home [folder]
        notebooks accounts
        notebooks account default <google-account-id>
@@ -192,6 +194,12 @@ fn run() -> Result<ExitCode> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["home"] => home_command(None)?,
+        // Naming a tool is explicit, so a skipped one is synced too.
+        ["sync", tool] if sync::LOCAL.contains(tool) => {
+            if sync::run_only(&mut Store::open(&config::root()?)?, &[tool])? > 0 {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         ["home", folder] => home_command(Some(folder))?,
         ["accounts"] => list_accounts()?,
         ["account", action, account] => account_command(action, account, None)?,
@@ -199,7 +207,7 @@ fn run() -> Result<ExitCode> {
         ["keepalive"] => return keepalive_all(),
         ["keepalive", "install"] => {
             keepalive::install_timer(&env::current_exe()?)?;
-            println!("Timer installed: sessions are refreshed every 10 minutes");
+            println!("Timer installed: sessions are refreshed every 8 minutes");
             println!(
                 "A browser that still uses a captured session may be signed out by this; \
                  capture from a separate private window and close it"
@@ -245,9 +253,27 @@ fn local_command(command: &str) -> Result<ExitCode> {
             println!("Ready: {}", root.display());
         }
         "sync" => {
-            if sync::run(&mut Store::open(&root)?)? > 0 {
+            let tools: Vec<&str> = sync::LOCAL
+                .into_iter()
+                .filter(|tool| !config.skips(tool, "local"))
+                .collect();
+            if sync::run_only(&mut Store::open(&root)?, &tools)? > 0 {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        "backup" => {
+            Store::open(&root)?.backup()?;
+            println!(
+                "Backup written: {}",
+                root.join("backups/archive.sqlite").display()
+            );
+        }
+        "clean" => {
+            let r = clean::duplicates(&Store::open(&root)?)?;
+            println!(
+                "Linked {} duplicate raw copies, freed {} bytes; removed {} stale partial files",
+                r.linked, r.bytes, r.partials
+            );
         }
         "build" => println!("Built: {}", build::run(&mut Store::open(&root)?)?),
         "plan" => {

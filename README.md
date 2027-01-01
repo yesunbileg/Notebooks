@@ -43,7 +43,7 @@ notebooks home ~/Documents/Memory     # saved; the extension's native host uses 
 notebooks accounts
 notebooks account default <id>
 notebooks account plan <id> pro       # free|plus|pro|ultra20|ultra30
-notebooks keepalive install           # systemd --user timer, every 10 minutes
+notebooks keepalive install           # systemd --user timer, every 8 minutes
 ```
 
 `NOTEBOOKS_HOME` still overrides the saved folder. Changing the folder moves no files.

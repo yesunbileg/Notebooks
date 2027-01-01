@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Google answers RotateCookies with this cadence in mind.
-const INTERVAL_MINUTES: u32 = 10;
+const INTERVAL_MINUTES: u32 = 8;
 const MIN_GAP_MS: i64 = 60_000;
 /// After a 401 the same cookies are not sent again for this long.
 const COOLDOWN_MS: i64 = 30 * 60_000;
@@ -197,7 +197,7 @@ pub fn install_timer(cli: &std::path::Path) -> Result<()> {
         &dir.join(format!("{UNIT}.timer")),
         format!(
             "[Unit]\nDescription=Refresh the saved NotebookLM session\n\n\
-             [Timer]\nOnCalendar=*:0/{INTERVAL_MINUTES}\nPersistent=true\nRandomizedDelaySec=30\n\n\
+             [Timer]\nOnActiveSec=1min\nOnUnitActiveSec={INTERVAL_MINUTES}min\nAccuracySec=15s\n\n\
              [Install]\nWantedBy=timers.target\n"
         )
         .as_bytes(),
