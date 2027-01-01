@@ -3,6 +3,7 @@
 use crate::{
     data::{Loader, Snapshot},
     icons::{self, Icon},
+    input,
     job::{self, Job},
     pages,
     picker::{Choice, Picker},
@@ -53,6 +54,8 @@ pub enum Action {
     Open(String),
     Confirm(Confirm),
     Logout(String),
+    /// Close the window although a task is running.
+    Quit,
 }
 
 /// A question asked before an action that is slow or cannot be undone.
@@ -92,6 +95,8 @@ pub struct App {
     picker: Option<Picker>,
     confirm: Option<Confirm>,
     forms: Forms,
+    /// The user agreed to stop the running task by closing.
+    quit: bool,
 }
 
 /// Starts the desktop's handler without waiting for it, and reaps it afterwards.
@@ -126,6 +131,7 @@ impl App {
             picker: None,
             confirm: None,
             forms: Forms::default(),
+            quit: false,
         }
     }
 
@@ -223,6 +229,10 @@ impl App {
                 }
             }
             Action::Confirm(confirm) => self.confirm = Some(confirm),
+            Action::Quit => {
+                self.quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Action::Logout(account) => {
                 let result = session::clear_cookies(&account);
                 if result.is_ok() {
@@ -230,6 +240,21 @@ impl App {
                 }
                 self.report(result, "Session устгалаа");
             }
+        }
+    }
+
+    /// Closing would kill the running task, so the window asks first. This covers the
+    /// compositor's close key as well as Ctrl+Q.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        if !self.quit && self.running() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.picker = None;
+            self.confirm = Some(Confirm {
+                title: "Ажил дуусаагүй байна",
+                body: "Хаавал ажил зогсоно. Юу ч эвдрэхгүй, дараа нь үргэлжлүүлж болно.",
+                button: "Зогсоод хаах",
+                action: Box::new(Action::Quit),
+            });
         }
     }
 
@@ -418,7 +443,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        input::fix(ctx, &mut raw.events);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guard_close(ctx);
         match self.loader.latest() {
             Some(Ok(snapshot)) => {
                 self.snapshot = Some(snapshot);

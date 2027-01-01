@@ -150,7 +150,7 @@ fn stats(ui: &mut egui::Ui, s: &Snapshot) {
     let values = [
         ("Чат", o.conversations),
         ("Мессеж", o.messages),
-        ("Source-д нэгтгэсэн", o.sealed),
+        ("Нэгтгэсэн", o.sealed),
     ];
     let columns = if ui.available_width() < 420.0 { 1 } else { 3 };
     for row in values.chunks(columns) {

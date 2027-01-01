@@ -11,7 +11,8 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui)
+            // `ui.columns` justifies, which would spread a wrapped label letter by letter.
+            ui.vertical(add).inner
         })
         .inner
 }
@@ -129,7 +130,12 @@ pub fn gauge(ui: &mut egui::Ui, title: &str, used: i64, limit: usize, note: &str
         };
         ui.add(
             egui::ProgressBar::new(ratio.min(1.0))
-                .fill(color)
+                // An empty bar still draws a dot of fill.
+                .fill(if used > 0 {
+                    color
+                } else {
+                    Color32::TRANSPARENT
+                })
                 .desired_height(8.0),
         );
         muted(ui, note);

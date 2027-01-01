@@ -4,6 +4,7 @@
 mod app;
 mod data;
 mod icons;
+mod input;
 mod job;
 mod pages;
 mod picker;
