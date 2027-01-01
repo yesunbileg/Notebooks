@@ -2,3 +2,4 @@
 - [Design](Design.md): дотроо яаж ажиллах
 - [Agent](Agent.md): AI agent-ийн дүрэм
 - [Usage](docs/USAGE.md): дэлгэрэнгүй заавар
+- [Tasks](Tasks.md): үлдсэн ажил
