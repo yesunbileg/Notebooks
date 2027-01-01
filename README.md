@@ -1,4 +1,4 @@
-- [Goal](Goal.md): юунд хүрэх
+- [Goal](Goal.md): **N1, хөдөлшгүй суурь**, юунд хүрэх
 - [Design](Design.md): дотроо яаж ажиллах
 - [Agent](Agent.md): AI agent-ийн дүрэм
 - [Usage](docs/USAGE.md): дэлгэрэнгүй заавар
