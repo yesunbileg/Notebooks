@@ -21,6 +21,7 @@ pub struct AccountView {
     pub checked: Option<keepalive::State>,
 }
 
+#[allow(dead_code)]
 pub fn tail(id: &str) -> String {
     let skip = id.chars().count().saturating_sub(6);
     format!("…{}", id.chars().skip(skip).collect::<String>())
@@ -29,7 +30,7 @@ pub fn tail(id: &str) -> String {
 impl AccountView {
     /// The email, else the last digits of the ID.
     pub fn who(&self) -> String {
-        self.email.clone().unwrap_or_else(|| tail(&self.id))
+        self.email.clone().unwrap_or_else(|| "No email".to_owned())
     }
 
     pub fn name(&self) -> String {
@@ -152,7 +153,7 @@ pub fn rows(provider: Provider, config: &Config, archive: &Archive) -> Vec<Row> 
             }
         }
         for (account, (chats, pending, email)) in accounts {
-            let who = email.map_or_else(|| tail(account), str::to_owned);
+            let who = email.map_or_else(|| "No email".to_owned(), str::to_owned);
             rows.push(Row {
                 name: match (provider, prefix) {
                     (Provider::Local, tool) => tool.to_owned(),
@@ -583,7 +584,7 @@ mod tests {
             ("a@example.com", 7, 2)
         );
         let google = rows(Provider::Google, &config, &archive);
-        assert_eq!(google[0].name, "AI Studio · …000111");
+        assert_eq!(google[0].name, "AI Studio · No email");
         let anthropic = rows(Provider::Anthropic, &config, &archive);
         assert!(anthropic[0].skipped && anthropic[0].chats == 0);
         let local = rows(Provider::Local, &config, &archive);

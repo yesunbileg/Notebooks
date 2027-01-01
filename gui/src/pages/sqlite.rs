@@ -36,19 +36,16 @@ fn folder(ui: &mut egui::Ui, view: &mut View<'_>) {
     let typed = view.forms.home.get_or_insert_with(|| root.clone());
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 120.0).max(120.0);
-        let response = widgets::field(ui, typed, "~/Memory", width, false);
-        if widgets::entered(ui, &response)
-            && !view.busy
-            && typed.trim() != root
-            && !typed.trim().is_empty()
-        {
+        let response = widgets::field(ui, typed, "/mnt/work/Documents/Notebooks", width, false);
+        let changed = !typed.trim().is_empty() && typed.trim() != root;
+        if widgets::entered(ui, &response) && !view.busy && changed {
             view.actions.push(Action::SetHome(typed.clone()));
         }
         if ui
-            .add_enabled(!view.busy, egui::Button::new("Choose..."))
+            .add_enabled(!view.busy && changed, primary("Save"))
             .clicked()
         {
-            view.actions.push(Action::Browse);
+            view.actions.push(Action::SetHome(typed.clone()));
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -61,7 +58,7 @@ fn folder(ui: &mut egui::Ui, view: &mut View<'_>) {
         if ui.button("Copy path").clicked() {
             view.actions.push(Action::Copy(root.clone()));
         }
-        muted(ui, "Enter = хэрэглэх. Хуучин файл зөөгдөхгүй.");
+        muted(ui, "Enter эсвэл Save = хэрэглэх. /mnt гэх мэт бүх зам болно.");
     });
 }
 
