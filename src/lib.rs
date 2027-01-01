@@ -1,6 +1,7 @@
 //! Everything behind the `notebooks` CLI, shared with the desktop app in `gui/`.
 
 pub mod agy;
+pub mod browser;
 pub mod build;
 pub mod checkpoint;
 pub mod codex;

@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const STATUS_FILE: &str = ".data/notebook-status.json";
 const MEMORY: &str = "memory";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Limits {
     pub notes: usize,
     pub sources: usize,

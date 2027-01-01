@@ -3,7 +3,7 @@ use notebooks::model::Result;
 use notebooks::nblm::{self, Remote};
 use notebooks::store::Store;
 use notebooks::{
-    build, control, keepalive, menu, probe, publish, session, summ, sync, verify, web,
+    browser, build, control, keepalive, menu, probe, publish, session, summ, sync, verify, web,
 };
 use std::env;
 use std::process::ExitCode;
@@ -15,6 +15,7 @@ const USAGE: &str = "usage: notebooks <menu|setup|sync|build|status|verify|plan|
        notebooks account label <google-account-id> <text>
        notebooks account plan <google-account-id> <free|plus|pro|ultra20|ultra30>
        notebooks keepalive [install|remove]
+       notebooks extension [install]
        notebooks session|smoke|probe|list|logout [google-account-id]
        notebooks publish [google-account-id] [notebook-id]";
 
@@ -207,6 +208,18 @@ fn run() -> Result<ExitCode> {
         ["keepalive", "remove"] => {
             keepalive::remove_timer()?;
             println!("Timer removed");
+        }
+        ["extension"] => match browser::registered() {
+            Some(program) => println!("Browser native host: {}", program.display()),
+            None => println!("Not registered: run `notebooks extension install`"),
+        },
+        ["extension", "install"] => {
+            for manifest in browser::install(&env::current_exe()?)? {
+                println!("Wrote {}", manifest.display());
+            }
+            if let Some(dir) = browser::extension_dir() {
+                println!("Load unpacked in brave://extensions: {}", dir.display());
+            }
         }
         [command @ ("session" | "smoke" | "probe" | "list" | "logout" | "publish")] => {
             return remote_command(command, Config::load()?.account()?, &[]);

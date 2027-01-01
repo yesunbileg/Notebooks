@@ -1,9 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Notebooks
+GenericName=AI chat archive
 Comment=AI chat archive and NotebookLM publishing
+Comment[mn]=AI чат архив ба NotebookLM руу нийтлэх
 Exec=notebooks-gui
-Icon=accessories-text-editor
+Icon=notebooks
 Terminal=false
 Categories=Utility;
+Keywords=notebooklm;archive;chat;codex;
 StartupWMClass=notebooks

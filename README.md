@@ -13,15 +13,28 @@ Archive your AI conversations and memory locally, and prepare them for NotebookL
 
 [User Requirements](docs/USER-REQUIREMENTS.md)
 
-## Desktop app (Linux)
+## Desktop app (Linux, Wayland/Hyprland)
+
+One of:
 
 ```sh
-cargo build --release --locked -p notebooks -p notebooks-gui
-target/release/notebooks-gui          # needs the `notebooks` CLI beside it or on PATH
+./packaging/install.sh                 # current user, no root; `--remove` undoes it
+cd packaging/arch && makepkg -si       # Arch package
 ```
 
-Arch Linux: `cd packaging/arch && makepkg -si`. Point the browser's native messaging
-manifest at `/usr/bin/notebooks` if you switch to the packaged binary.
+Then open **Notebooks** from the launcher. The first screen walks through: create the
+archive, connect the Brave extension, save the NotebookLM session, sync, publish.
+`install.sh` registers the native messaging host itself; after `makepkg`, press
+"Холболт бүртгэх" in the app (or run `notebooks extension install`).
+
+Keys: `Ctrl+1…4` pages, `F5` reload, `Ctrl+Q` close. Right-click any field to paste.
+
+Hyprland 0.55+ (`~/.config/hypr/hyprland.lua`), optional:
+
+```lua
+hl.bind("SUPER + N", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/notebooks-gui"))
+hl.window_rule({ match = { class = "^notebooks$" }, float = true, size = "1100 720", center = true })
+```
 
 ## Archive folder and accounts
 

@@ -1,5 +1,6 @@
 //! A small folder chooser that needs no desktop portal or GTK.
 
+use crate::widgets;
 use eframe::egui::{self, RichText};
 use std::path::PathBuf;
 
@@ -9,6 +10,8 @@ pub struct Picker {
     error: Option<String>,
     show_hidden: bool,
     new_name: String,
+    /// A typed or pasted destination.
+    path: String,
 }
 
 pub enum Choice {
@@ -30,6 +33,7 @@ impl Picker {
             error: None,
             show_hidden: false,
             new_name: String::new(),
+            path: String::new(),
         };
         picker.read();
         picker
@@ -55,20 +59,32 @@ impl Picker {
     fn open(&mut self, path: PathBuf) {
         self.current = path;
         self.new_name.clear();
+        self.path.clear();
         self.read();
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Choice {
         let mut choice = Choice::Open;
         let mut go = None;
-        let response = egui::Modal::new(egui::Id::unique("folder-picker")).show(ctx, |ui| {
-            ui.set_width(520.0);
+        let response = widgets::modal(ctx, "folder-picker", |ui| {
+            ui.set_width(520.0_f32.min(ctx.content_rect().width() - 60.0));
             ui.heading("Архивын хавтас сонгох");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Дээш").clicked() {
                     go = self.current.parent().map(PathBuf::from);
                 }
                 ui.monospace(self.current.display().to_string());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if widgets::field(ui, &mut self.path, "Зам буулгаад Enter", 320.0, true)
+                {
+                    let typed = PathBuf::from(self.path.trim());
+                    if typed.is_dir() && typed.is_absolute() {
+                        go = Some(typed);
+                    } else {
+                        self.error = Some("Ийм хавтас алга (бүтэн зам бичнэ)".into());
+                    }
+                }
             });
             if ui
                 .checkbox(&mut self.show_hidden, "Нуугдсан хавтас")
@@ -78,7 +94,7 @@ impl Picker {
             }
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height(280.0)
+                .max_height((ctx.content_rect().height() - 320.0).clamp(80.0, 280.0))
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     if let Some(error) = &self.error {
@@ -93,7 +109,7 @@ impl Picker {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Шинэ хавтас:");
-                ui.text_edit_singleline(&mut self.new_name);
+                widgets::field(ui, &mut self.new_name, "", 240.0, false);
             });
             ui.horizontal(|ui| {
                 let name = self.new_name.trim();
@@ -105,7 +121,7 @@ impl Picker {
                     self.current.join(name)
                 };
                 if ui
-                    .add_enabled(valid, crate::theme::primary("Энэ хавтсыг сонгох"))
+                    .add_enabled(valid, widgets::primary("Энэ хавтсыг сонгох"))
                     .clicked()
                 {
                     choice = Choice::Chosen(target);

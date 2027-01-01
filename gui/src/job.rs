@@ -1,11 +1,13 @@
-//! One CLI command at a time, with its output streamed into the window. Every command is
-//! journaled, so stopping it is safe.
+//! One CLI task at a time, possibly of several commands, with its output streamed into the
+//! window. Every command is journaled, so stopping it is safe.
 
 use eframe::egui;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 const KEEP_LINES: usize = 2000;
 
@@ -36,36 +38,49 @@ fn forward(stream: impl Read + Send + 'static, lines: Sender<String>, ctx: egui:
     });
 }
 
+fn spawn(args: &[String], ctx: &egui::Context) -> Result<(Child, Receiver<String>), String> {
+    let cli = cli_path().ok_or("`notebooks` програм олдсонгүй")?;
+    let mut child = Command::new(cli)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let (send, output) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        forward(out, send.clone(), ctx.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        forward(err, send, ctx.clone());
+    }
+    Ok((child, output))
+}
+
 pub struct Job {
     pub title: String,
     pub lines: Vec<String>,
-    /// `None` while running.
     pub success: Option<bool>,
+    /// Commands still to run after the current one succeeds.
+    queue: VecDeque<Vec<String>>,
     child: Child,
     output: Receiver<String>,
 }
 
 impl Job {
-    pub fn start(title: &str, args: &[&str], ctx: &egui::Context) -> Result<Self, String> {
-        let cli = cli_path().ok_or("`notebooks` програм олдсонгүй")?;
-        let mut child = Command::new(cli)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let (send, output) = mpsc::channel();
-        if let Some(out) = child.stdout.take() {
-            forward(out, send.clone(), ctx.clone());
-        }
-        if let Some(err) = child.stderr.take() {
-            forward(err, send, ctx.clone());
-        }
+    pub fn start(
+        title: &str,
+        steps: Vec<Vec<String>>,
+        ctx: &egui::Context,
+    ) -> Result<Self, String> {
+        let mut queue = VecDeque::from(steps);
+        let first = queue.pop_front().ok_or("no command")?;
+        let (child, output) = spawn(&first, ctx)?;
         Ok(Self {
             title: title.to_owned(),
             lines: Vec::new(),
             success: None,
+            queue,
             child,
             output,
         })
@@ -75,21 +90,17 @@ impl Job {
         self.success.is_none()
     }
 
-    /// Collects output. Returns `true` once, when the command has just finished.
-    pub fn poll(&mut self) -> bool {
+    /// Collects output. Returns `true` once, when the whole task has just finished.
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         // Read the exit status first: then the drain below cannot miss a final line
         // of a finished process, except one still in flight in a reader thread.
         let status = match self.success {
             None => self.child.try_wait().ok().flatten(),
             Some(_) => None,
         };
-        let finished = status.is_some();
-        if finished {
+        if status.is_some() {
             // Both pipes are closed, so this ends as soon as the readers are done.
-            while let Ok(line) = self
-                .output
-                .recv_timeout(std::time::Duration::from_millis(100))
-            {
+            while let Ok(line) = self.output.recv_timeout(Duration::from_millis(100)) {
                 self.lines.push(line);
             }
         }
@@ -97,14 +108,30 @@ impl Job {
         if self.lines.len() > KEEP_LINES {
             self.lines.drain(..self.lines.len() - KEEP_LINES);
         }
-        if let Some(status) = status {
-            self.success = Some(status.success());
+        let Some(status) = status else { return false };
+        if status.success()
+            && let Some(next) = self.queue.pop_front()
+        {
+            match spawn(&next, ctx) {
+                Ok((child, output)) => {
+                    self.child = child;
+                    self.output = output;
+                    return false;
+                }
+                Err(e) => {
+                    self.lines.push(e);
+                    self.success = Some(false);
+                    return true;
+                }
+            }
         }
-        finished
+        self.success = Some(status.success());
+        true
     }
 
     pub fn stop(&mut self) {
         if self.running() {
+            self.queue.clear();
             let _ = self.child.kill();
         }
     }
