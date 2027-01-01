@@ -66,7 +66,7 @@ impl Picker {
     pub fn show(&mut self, ctx: &egui::Context) -> Choice {
         let mut choice = Choice::Open;
         let mut go = None;
-        let response = widgets::modal(ctx, "folder-picker", |ui| {
+        let response = widgets::dialog(ctx, "folder-picker", |ui| {
             ui.set_width(520.0_f32.min(ctx.content_rect().width() - 60.0));
             ui.heading("Архивын хавтас сонгох");
             ui.horizontal_wrapped(|ui| {
@@ -76,8 +76,8 @@ impl Picker {
                 ui.monospace(self.current.display().to_string());
             });
             ui.horizontal_wrapped(|ui| {
-                if widgets::field(ui, &mut self.path, "Зам буулгаад Enter", 320.0, true)
-                {
+                let path = widgets::field(ui, &mut self.path, "Зам буулгаад Enter", 320.0, true);
+                if widgets::entered(ui, &path) {
                     let typed = PathBuf::from(self.path.trim());
                     if typed.is_dir() && typed.is_absolute() {
                         go = Some(typed);

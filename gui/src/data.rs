@@ -1,18 +1,15 @@
-//! State is read on a worker thread: SQLite and the keyring (which may show an unlock
-//! prompt) must never stall a frame. The window is repainted only when something changed,
-//! so an idle app costs no frames.
+//! State is read on a worker thread: SQLite, the disk walk and the keyring (which may
+//! show an unlock prompt) must never stall a frame. Nothing is polled: the thread sleeps
+//! until the app asks (startup, the refresh button, a finished job, a changed setting).
 
 use eframe::egui;
-use notebooks::config::{self, Account, Config, Origin, Plan};
-use notebooks::control::{self, Overview};
+use notebooks::config::{self, Account, Config, Origin};
+use notebooks::control::{self, Archive, Overview};
 use notebooks::{browser, keepalive, probe, publish::Limits, session};
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
-
-const TICK: Duration = Duration::from_secs(3);
-/// The keyring is asked on request and on every n-th tick.
-const KEYRING_TICKS: u32 = 10;
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Clone, PartialEq)]
 pub struct AccountView {
@@ -24,19 +21,221 @@ pub struct AccountView {
     pub checked: Option<keepalive::State>,
 }
 
+pub fn tail(id: &str) -> String {
+    let skip = id.chars().count().saturating_sub(6);
+    format!("…{}", id.chars().skip(skip).collect::<String>())
+}
+
 impl AccountView {
-    pub fn tail(&self) -> &str {
-        &self.id[self.id.len().saturating_sub(6)..]
+    /// The email, else the last digits of the ID.
+    pub fn who(&self) -> String {
+        self.email.clone().unwrap_or_else(|| tail(&self.id))
     }
 
     pub fn name(&self) -> String {
-        if !self.settings.label.is_empty() {
-            self.settings.label.clone()
-        } else if let Some(email) = &self.email {
-            email.clone()
+        if self.settings.label.is_empty() {
+            self.who()
         } else {
-            format!("Account …{}", self.tail())
+            self.settings.label.clone()
         }
+    }
+
+    pub fn session(&self) -> Session {
+        match &self.checked {
+            _ if !self.has_session => Session::Missing,
+            Some(c) if c.valid => Session::Ok,
+            Some(_) => Session::Expired,
+            None => Session::Unchecked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Session {
+    Ok,
+    Unchecked,
+    Expired,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    OpenAi,
+    Google,
+    Anthropic,
+    Local,
+}
+
+impl Provider {
+    pub const ALL: [Self; 4] = [Self::OpenAi, Self::Google, Self::Anthropic, Self::Local];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Google => "Google",
+            Self::Anthropic => "Anthropic",
+            Self::Local => "Local",
+        }
+    }
+
+    /// Services that share one row per account, with the row's prefix.
+    fn families(self) -> &'static [(&'static str, &'static [&'static str])] {
+        match self {
+            Self::OpenAi => &[("", &["chatgpt", "chatgpt_dots", "chatgpt_codex"])],
+            Self::Google => &[("", &["gemini"]), ("AI Studio", &["ai_studio"])],
+            Self::Anthropic => &[("", &["claude", "claude_duet"])],
+            Self::Local => &[
+                ("Codex", &["codex"]),
+                ("OpenCode", &["opencode"]),
+                ("Agy", &["agy"]),
+            ],
+        }
+    }
+}
+
+/// One chip: an account of a web service, or a local tool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub account: String,
+    pub services: &'static [&'static str],
+    pub chats: i64,
+    pub pending: i64,
+    pub skipped: bool,
+}
+
+impl Row {
+    /// The site where the extension syncs this row. Local tools have none.
+    pub fn site(&self) -> Option<&'static str> {
+        match *self.services.first()? {
+            "chatgpt" => Some("https://chatgpt.com/"),
+            "gemini" => Some("https://gemini.google.com/app"),
+            "ai_studio" => Some("https://aistudio.google.com/"),
+            "claude" => Some("https://claude.ai/"),
+            _ => None,
+        }
+    }
+
+    pub fn status(&self) -> String {
+        let state = if self.skipped {
+            "skipped".to_owned()
+        } else if self.pending > 0 {
+            format!("{} pending", self.pending)
+        } else {
+            "synced".to_owned()
+        };
+        format!("{} chats · {state}", self.chats)
+    }
+}
+
+/// The chips of one card. Local tools are always listed; web accounts once seen.
+pub fn rows(provider: Provider, config: &Config, archive: &Archive) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for &(prefix, services) in provider.families() {
+        let mut accounts: BTreeMap<&str, (i64, i64, Option<&str>)> = BTreeMap::new();
+        if provider == Provider::Local {
+            accounts.insert("local", (0, 0, None));
+        }
+        let of_family = |service: &str| services.contains(&service);
+        for t in archive.tallies.iter().filter(|t| of_family(&t.service)) {
+            let entry = accounts.entry(&t.account).or_default();
+            entry.0 += t.chats;
+            entry.1 += t.pending;
+            entry.2 = entry.2.or(t.email.as_deref());
+        }
+        // An unlinked account stays listed, so it can be switched on again.
+        for key in &config.skip {
+            if let Some((service, account)) = key.split_once(':')
+                && of_family(service)
+            {
+                accounts.entry(account).or_default();
+            }
+        }
+        for (account, (chats, pending, email)) in accounts {
+            let who = email.map_or_else(|| tail(account), str::to_owned);
+            rows.push(Row {
+                name: match (provider, prefix) {
+                    (Provider::Local, tool) => tool.to_owned(),
+                    (_, "") => who,
+                    (_, prefix) => format!("{prefix} · {who}"),
+                },
+                account: account.to_owned(),
+                services,
+                chats,
+                pending,
+                skipped: services.iter().all(|s| config.skips(s, account)),
+            });
+        }
+    }
+    rows
+}
+
+/// Bytes on disk, by part of the archive folder.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Usage {
+    pub raw: u64,
+    pub files: u64,
+    pub sqlite: u64,
+    pub backups: u64,
+    pub outbox: u64,
+    pub total: u64,
+}
+
+impl Usage {
+    pub fn parts(&self) -> [(&'static str, u64); 6] {
+        let named = self.raw + self.files + self.sqlite + self.backups + self.outbox;
+        [
+            ("raw", self.raw),
+            ("Files", self.files),
+            ("sqlite", self.sqlite),
+            ("backups", self.backups),
+            ("outbox", self.outbox),
+            ("other", self.total.saturating_sub(named)),
+        ]
+    }
+
+    /// Hard-linked copies (see "Clean duplicates") are counted once.
+    fn measure(root: &Path) -> Self {
+        fn walk(root: &Path, dir: &Path, seen: &mut HashSet<(u64, u64)>, usage: &mut Usage) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                let path = entry.path();
+                if meta.is_dir() {
+                    walk(root, &path, seen, usage);
+                } else if meta.is_file()
+                    && (meta.nlink() < 2 || seen.insert((meta.dev(), meta.ino())))
+                {
+                    let size = meta.len();
+                    usage.total += size;
+                    let Ok(at) = path.strip_prefix(root) else {
+                        continue;
+                    };
+                    if at.starts_with(".data/raw") {
+                        usage.raw += size;
+                    } else if at.starts_with(".data/outbox") {
+                        usage.outbox += size;
+                    } else if at.starts_with("Files") {
+                        usage.files += size;
+                    } else if at.starts_with("backups") {
+                        usage.backups += size;
+                    } else if at
+                        .to_str()
+                        .is_some_and(|s| s.starts_with(".data/archive.sqlite"))
+                    {
+                        usage.sqlite += size;
+                    }
+                }
+            }
+        }
+        let mut usage = Self::default();
+        // Only an archive is measured: a chosen folder may hold anything else.
+        if root.join(".data/archive.sqlite").is_file() {
+            walk(root, root, &mut HashSet::new(), &mut usage);
+        }
+        usage
     }
 }
 
@@ -46,6 +245,8 @@ pub struct Snapshot {
     pub root: PathBuf,
     pub origin: Origin,
     pub overview: Overview,
+    pub archive: Archive,
+    pub usage: Usage,
     pub accounts: Vec<AccountView>,
     pub limits: Limits,
     pub timer: bool,
@@ -66,21 +267,17 @@ impl Snapshot {
         self.accounts.iter().find(|a| &a.id == id)
     }
 
-    pub fn has_session(&self) -> bool {
-        self.publish_account().is_some_and(|a| a.has_session)
+    /// The command that publishes, once a session and a notebook are known.
+    pub fn publish_command(&self) -> Option<Vec<String>> {
+        let account = self.publish_account().filter(|a| a.has_session)?;
+        let (notebook, _) = self.overview.notebook.as_ref()?;
+        Some(vec!["publish".into(), account.id.clone(), notebook.clone()])
     }
 
-    pub fn extension_connected(&self) -> bool {
-        self.host.is_some() || self.accounts.iter().any(|a| a.has_session)
-    }
-
-    /// Every first-run step is behind the user.
-    pub fn onboarded(&self) -> bool {
-        self.overview.exists
-            && self.extension_connected()
-            && self.has_session()
-            && self.overview.conversations > 0
-            && self.overview.notebook.is_some()
+    pub fn sources_used(&self) -> i64 {
+        self.overview
+            .remote_sources
+            .unwrap_or(self.overview.sources)
     }
 }
 
@@ -89,7 +286,7 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(program).is_file()))
 }
 
-fn load(keyring: Option<&[AccountView]>) -> Result<Snapshot, String> {
+fn load() -> Result<Snapshot, String> {
     let text = |e: Box<dyn std::error::Error>| e.to_string();
     let config = Config::load().map_err(text)?;
     let (root, origin) = config.root().map_err(text)?;
@@ -98,9 +295,7 @@ fn load(keyring: Option<&[AccountView]>) -> Result<Snapshot, String> {
         .map_err(text)?
         .into_iter()
         .map(|known| AccountView {
-            has_session: keyring
-                .and_then(|old| old.iter().find(|a| a.id == known.id))
-                .map_or_else(|| session::has_cookies(&known.id), |a| a.has_session),
+            has_session: session::has_cookies(&known.id),
             checked: keepalive::state(&known.id),
             settings: config.accounts.get(&known.id).cloned().unwrap_or_default(),
             is_default: config.default_account.as_deref() == Some(&known.id),
@@ -114,6 +309,8 @@ fn load(keyring: Option<&[AccountView]>) -> Result<Snapshot, String> {
         .or_else(|| config.default_account.clone());
     let limits = config.limits(account.as_deref()).map_err(text)?;
     Ok(Snapshot {
+        archive: control::archive(&root),
+        usage: Usage::measure(&root),
         config,
         root,
         origin,
@@ -136,32 +333,21 @@ impl Loader {
         let (refresh, requests) = mpsc::channel::<()>();
         let (send, results) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut last: Option<Result<Snapshot, String>> = None;
-            let mut tick = 0;
             loop {
-                let cached = last.as_ref().and_then(|r| r.as_ref().ok());
-                let reuse = cached
-                    .filter(|_| tick % KEYRING_TICKS != 0)
-                    .map(|s| s.accounts.as_slice());
-                let snapshot = load(reuse);
-                if last.as_ref() != Some(&snapshot) {
-                    if send.send(snapshot.clone()).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
-                    last = Some(snapshot);
+                if send.send(load()).is_err() {
+                    return;
                 }
-                match requests.recv_timeout(TICK) {
-                    Ok(()) => tick = 0,
-                    Err(RecvTimeoutError::Timeout) => tick = tick.wrapping_add(1),
-                    Err(RecvTimeoutError::Disconnected) => return,
+                ctx.request_repaint();
+                if requests.recv().is_err() {
+                    return;
                 }
+                // Several requests while loading need only one more load.
+                while requests.try_recv().is_ok() {}
             }
         });
         Self { refresh, results }
     }
 
-    /// Reload now, including the keyring.
     pub fn refresh(&self) {
         let _ = self.refresh.send(());
     }
@@ -179,30 +365,18 @@ pub enum Tone {
     Bad,
 }
 
-/// The button offered with the advice.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Next {
-    Nothing,
-    Setup,
-    Connect,
-    Accounts,
-    Publish,
-}
-
 pub struct Advice {
     pub tone: Tone,
     pub title: &'static str,
     pub detail: String,
-    pub next: Next,
 }
 
 /// The single most useful thing to tell the user right now.
 pub fn advice(s: &Snapshot) -> Advice {
-    let say = |tone, title, detail: String, next| Advice {
+    let say = |tone, title, detail: String| Advice {
         tone,
         title,
         detail,
-        next,
     };
     let o = &s.overview;
     if !o.exists {
@@ -210,37 +384,30 @@ pub fn advice(s: &Snapshot) -> Advice {
             Tone::Warn,
             "Архив үүсгээгүй байна",
             format!("{} дотор үүснэ.", s.root.display()),
-            Next::Setup,
         );
     }
     if o.busy {
         return say(
             Tone::Info,
             "Ажиллаж байна",
-            "Архивыг ашиглаж байна. Тоонууд өөрөө шинэчлэгдэнэ.".into(),
-            Next::Nothing,
+            "Архивыг өөр процесс ашиглаж байна. Дууссаны дараа шинэчилнэ үү.".into(),
         );
     }
     let Some(account) = s.publish_account() else {
-        let (detail, next) = if s.extension_connected() {
-            (
-                "Brave extension дээр «Save NotebookLM session» дарна уу.",
-                Next::Accounts,
-            )
-        } else {
-            ("Эхлээд Brave extension-оо холбоно уу.", Next::Connect)
-        };
-        return say(Tone::Warn, "Google account алга", detail.into(), next);
+        return say(
+            Tone::Warn,
+            "Google account алга",
+            "Brave extension дээр «Save NotebookLM session» дарна уу.".into(),
+        );
     };
-    if !account.has_session || account.checked.as_ref().is_some_and(|c| !c.valid) {
+    if matches!(account.session(), Session::Missing | Session::Expired) {
         return say(
             Tone::Bad,
             "Google session хүчингүй",
             format!(
-                "{}: extension-оос session дахин хадгална уу.",
+                "{}: extension-оос session дахин хадгална уу.\nRun: Save from Brave",
                 account.name()
             ),
-            Next::Accounts,
         );
     }
     let full = o.notes >= s.limits.notes as i64;
@@ -249,10 +416,9 @@ pub fn advice(s: &Snapshot) -> Advice {
             Tone::Bad,
             "Note дүүрсэн, publish зогсоно",
             format!(
-                "Probe: {}. Publish хэсгийн «Оношилгоо»-оос Probe ажиллуулна уу. Юу ч устгаагүй.",
+                "Probe: {}. Тохиргоо › Оношилгоо дотроос Probe ажиллуулна уу. Юу ч устгаагүй.",
                 o.probe.as_deref().unwrap_or("хийгээгүй")
             ),
-            Next::Publish,
         );
     }
     if full {
@@ -262,14 +428,12 @@ pub fn advice(s: &Snapshot) -> Advice {
             "Дараагийн publish хамгийн хуучин чатуудыг text source болгож, буцааж уншиж \
              баталгаажуулсны дараа note-ыг чөлөөлнө."
                 .into(),
-            Next::Publish,
         );
     }
     say(
         Tone::Good,
         "Бэлэн",
         format!("{} note-ын зай үлдсэн.", s.limits.notes as i64 - o.notes),
-        Next::Publish,
     )
 }
 
@@ -287,28 +451,35 @@ pub fn notebook_id(input: &str) -> Option<&str> {
     valid.then_some(id)
 }
 
-pub fn ago(at_ms: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
-    match (now - at_ms).max(0) / 1000 {
-        0..60 => "саяхан".to_owned(),
-        s @ 60..3600 => format!("{} минутын өмнө", s / 60),
-        s @ 3600..86_400 => format!("{} цагийн өмнө", s / 3600),
-        s => format!("{} өдрийн өмнө", s / 86_400),
+/// `1748` → `1,748`.
+pub fn count(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::from(if n < 0 { "-" } else { "" });
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
     }
+    out
 }
 
-pub fn plan_name(plan: Plan) -> String {
-    let (notes, sources) = plan.limits();
-    let name = match plan {
-        Plan::Free => "Free",
-        Plan::Plus => "AI Plus",
-        Plan::Pro => "AI Pro",
-        Plan::Ultra20 => "Ultra 20TB",
-        Plan::Ultra30 => "Ultra 30TB",
-    };
-    format!("{name} · {notes} note / {sources} source")
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1023.5 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
 }
 
 pub fn root_origin(origin: config::Origin) -> &'static str {
@@ -322,6 +493,7 @@ pub fn root_origin(origin: config::Origin) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notebooks::control::Tally;
 
     fn snapshot(notes: i64, probe: Option<&str>) -> Snapshot {
         let id = "1".repeat(21);
@@ -336,6 +508,8 @@ mod tests {
                 probe: probe.map(str::to_owned),
                 ..Default::default()
             },
+            archive: Archive::default(),
+            usage: Usage::default(),
             accounts: vec![AccountView {
                 id,
                 email: None,
@@ -378,5 +552,55 @@ mod tests {
         for bad in ["", "two words", "https://notebook.google.com/"] {
             assert_eq!(notebook_id(bad), None);
         }
+    }
+
+    #[test]
+    fn chips_group_services_per_account_and_keep_unlinked_ones() {
+        let tally = |service: &str, account: &str, chats, email: Option<&str>| Tally {
+            service: service.into(),
+            account: account.into(),
+            chats,
+            pending: 1,
+            email: email.map(str::to_owned),
+        };
+        let archive = Archive {
+            tallies: vec![
+                tally("chatgpt", "user-abcdef123456", 5, Some("a@example.com")),
+                tally("chatgpt_codex", "user-abcdef123456", 2, None),
+                tally("ai_studio", "999000111", 9, None),
+                tally("codex", "local", 3, None),
+            ],
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.set_skipped("claude", "gone", true);
+        config.set_skipped("claude_duet", "gone", true);
+
+        let openai = rows(Provider::OpenAi, &config, &archive);
+        assert_eq!(openai.len(), 1);
+        assert_eq!(
+            (openai[0].name.as_str(), openai[0].chats, openai[0].pending),
+            ("a@example.com", 7, 2)
+        );
+        let google = rows(Provider::Google, &config, &archive);
+        assert_eq!(google[0].name, "AI Studio · …000111");
+        let anthropic = rows(Provider::Anthropic, &config, &archive);
+        assert!(anthropic[0].skipped && anthropic[0].chats == 0);
+        let local = rows(Provider::Local, &config, &archive);
+        let names: Vec<_> = local.iter().map(|r| (r.name.as_str(), r.chats)).collect();
+        assert_eq!(names, [("Codex", 3), ("OpenCode", 0), ("Agy", 0)]);
+    }
+
+    #[test]
+    fn numbers_and_sizes_are_readable() {
+        assert_eq!(
+            [count(0), count(999), count(1748), count(1_234_567)],
+            ["0", "999", "1,748", "1,234,567"]
+        );
+        assert_eq!(
+            [size(0), size(1536), size(741 << 20), size(1_181_116_006)],
+            ["0 B", "1.5 KB", "741 MB", "1.1 GB"]
+        );
+        assert_eq!(tail("user-abcdef123456"), "…123456");
     }
 }

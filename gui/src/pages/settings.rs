@@ -1,156 +1,162 @@
-use super::command;
+//! What is set up once: the extension, Google accounts, diagnostics and the compositor.
+
+use super::{View, frame};
 use crate::{
-    app::{Action, Forms},
-    data::{self, Snapshot},
+    app::{Action, Confirm},
+    data::AccountView,
+    icons::Icon,
     theme,
-    widgets::{badge, card, colored, field, muted, page_title, primary, section},
+    widgets::{self, colored, muted, pill, primary},
 };
-use eframe::egui;
-use notebooks::{browser, config::Origin};
+use eframe::egui::{self, RichText};
+use notebooks::{browser, config::Plan};
 
-fn folder(
-    ui: &mut egui::Ui,
-    s: &Snapshot,
-    forms: &mut Forms,
-    busy: bool,
-    actions: &mut Vec<Action>,
-) {
-    let root = s.root.display().to_string();
-    section(ui, "Архивын хавтас");
-    ui.monospace(&root);
-    muted(ui, format!("Эх сурвалж: {}", data::root_origin(s.origin)));
-    if s.origin == Origin::Environment {
-        colored(
-            ui,
-            theme::WARN,
-            "NOTEBOOKS_HOME тохируулсан тул сонголт энэ апп-д үйлчлэхгүй.",
-        );
-    }
-    ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(!busy, primary("Хавтас сонгох…")).clicked() {
-            actions.push(Action::Browse);
-        }
-        if ui
-            .add_enabled(s.overview.exists, egui::Button::new("Нээх"))
-            .clicked()
-        {
-            actions.push(Action::Open(root.clone()));
-        }
-        if ui.button("Зам хуулах").clicked() {
-            actions.push(Action::Copy(root.clone()));
-        }
-        if !s.overview.exists
-            && ui
-                .add_enabled(!busy, egui::Button::new("Энд архив үүсгэх"))
-                .clicked()
-        {
-            actions.push(Action::Run("Setup", vec![command(&["setup"])]));
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        let entered = field(
-            ui,
-            &mut forms.home,
-            "эсвэл зам: ~/Documents/Memory",
-            320.0,
-            true,
-        );
-        let typed = !busy && !forms.home.trim().is_empty();
-        if (ui
-            .add_enabled(typed, egui::Button::new("Хэрэглэх"))
-            .clicked()
-            || entered)
-            && typed
-        {
-            actions.push(Action::SetHome(forms.home.clone()));
-        }
-    });
-    muted(
-        ui,
-        "Хавтас солиход хуучин файл зөөгдөхгүй. Зөөх бол өөрөө хуулаад дараа нь сонгоно.",
-    );
-}
-
-fn extension(ui: &mut egui::Ui, s: &Snapshot, actions: &mut Vec<Action>) {
-    ui.horizontal_wrapped(|ui| {
-        section(ui, "Brave extension");
-        if s.host.is_some() {
-            badge(ui, theme::GOOD, "бүртгэлтэй");
+fn extension(ui: &mut egui::Ui, view: &mut View<'_>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Brave extension").strong());
+        if view.s.host.is_some() {
+            pill(ui, theme::GOOD, "бүртгэлтэй");
         } else {
-            badge(ui, theme::WARN, "бүртгээгүй");
+            pill(ui, theme::WARN, "бүртгээгүй");
         }
     });
     muted(
         ui,
-        "1. Холболт бүртгэх  2. brave://extensions › Developer mode  3. Load unpacked › доорх хавтас",
+        "1. Холболт бүртгэх  2. brave://extensions › Developer mode  3. Load unpacked",
     );
-    if let Some(program) = &s.host {
-        muted(
-            ui,
-            format!("Browser ажиллуулах програм: {}", program.display()),
-        );
-    }
     let dir = browser::extension_dir().map(|d| d.display().to_string());
     if let Some(dir) = &dir {
-        ui.monospace(dir);
+        ui.add(egui::Label::new(RichText::new(dir).monospace()).wrap());
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.add(primary("Холболт бүртгэх")).clicked() {
-            actions.push(Action::ConnectBrowser);
+        if ui.button("Холболт бүртгэх").clicked() {
+            view.actions.push(Action::ConnectBrowser);
         }
         if let Some(dir) = dir
             && ui.button("Хавтасны зам хуулах").clicked()
         {
-            actions.push(Action::Copy(dir));
+            view.actions.push(Action::Copy(dir));
         }
         if ui.button("brave://extensions хуулах").clicked() {
-            actions.push(Action::Copy("brave://extensions".into()));
+            view.actions.push(Action::Copy("brave://extensions".into()));
         }
     });
 }
 
-fn keep_alive(ui: &mut egui::Ui, s: &Snapshot, actions: &mut Vec<Action>) {
-    section(ui, "Session keep-alive");
-    muted(ui, "systemd --user timer 10 минут тутамд cookie сунгана.");
-    colored(
-        ui,
-        theme::WARN,
-        "Анхаар: Brave ижил session-ийг ашигласаар байвал logout болж болзошгүй. \
-         Тусдаа private цонхноос session хадгалаад цонхыг нь хаагаарай.",
-    );
-    let mut on = s.timer;
-    if ui.checkbox(&mut on, "Timer асаалттай").changed() {
-        actions.push(Action::Timer(on));
-    }
+fn plan_name(plan: Plan) -> String {
+    let (notes, sources) = plan.limits();
+    let name = match plan {
+        Plan::Free => "Free",
+        Plan::Plus => "AI Plus",
+        Plan::Pro => "AI Pro",
+        Plan::Ultra20 => "Ultra 20TB",
+        Plan::Ultra30 => "Ultra 30TB",
+    };
+    format!("{name} · {notes} note / {sources} source")
 }
 
-fn backlog(ui: &mut egui::Ui, s: &Snapshot, forms: &mut Forms, actions: &mut Vec<Action>) {
-    section(ui, "Backlog");
-    let current = match s.config.recent_notes {
-        Some(usize::MAX) => "all".to_owned(),
-        Some(n) => n.to_string(),
-        None => "100".to_owned(),
-    };
-    muted(
-        ui,
-        format!("Хамгийн шинэ {current} чат үргэлж note байна (all = багцлахгүй)."),
-    );
+fn account(ui: &mut egui::Ui, view: &mut View<'_>, a: &AccountView) {
     ui.horizontal_wrapped(|ui| {
-        let entered = field(ui, &mut forms.recent, &current, 100.0, false);
-        let typed = forms.recent.trim();
-        let value = if typed == "all" {
-            Some(usize::MAX)
-        } else {
-            typed.parse().ok()
-        };
-        if (ui
-            .add_enabled(value.is_some(), egui::Button::new("Хадгалах"))
+        ui.label(RichText::new(a.who()).strong());
+        if a.is_default {
+            pill(ui, theme::ACCENT, "анхдагч");
+        }
+        if view.s.overview.account.as_deref() == Some(&a.id) {
+            pill(ui, theme::GOOD, "энэ архивын account");
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let label = view
+            .forms
+            .labels
+            .entry(a.id.clone())
+            .or_insert_with(|| a.settings.label.clone());
+        let response = widgets::field(ui, label, "нэр, жишээ нь: ажил", 190.0, false);
+        if response.lost_focus() && label.trim() != a.settings.label {
+            let (id, label) = (a.id.clone(), label.trim().to_owned());
+            view.actions.push(Action::change(move |c| {
+                c.accounts.entry(id).or_default().label = label;
+            }));
+        }
+        let mut plan = a.settings.plan;
+        egui::ComboBox::from_id_salt("plan")
+            .selected_text(plan_name(plan))
+            .width(230.0)
+            .show_ui(ui, |ui| {
+                for p in Plan::ALL {
+                    ui.selectable_value(&mut plan, p, plan_name(p));
+                }
+            });
+        if plan != a.settings.plan {
+            let id = a.id.clone();
+            view.actions.push(Action::change(move |c| {
+                c.accounts.entry(id).or_default().plan = plan;
+            }));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if !a.is_default && ui.button("Анхдагч болгох").clicked() {
+            let id = a.id.clone();
+            view.actions.push(Action::change(move |c| {
+                c.accounts.entry(id.clone()).or_default();
+                c.default_account = Some(id);
+            }));
+        }
+        if ui
+            .add_enabled(
+                a.has_session && !view.busy,
+                egui::Button::new("Session устгах"),
+            )
             .clicked()
-            || entered)
-            && value.is_some()
         {
-            forms.recent.clear();
-            actions.push(Action::Change(Box::new(move |c| c.recent_notes = value)));
+            view.actions.push(Action::Confirm(Confirm {
+                title: "Session устгах уу?",
+                body: "Keyring дэх хадгалсан cookie устна. Архив, notebook-д юу ч болохгүй.",
+                button: "Устгах",
+                action: Box::new(Action::Logout(a.id.clone())),
+            }));
+        }
+    });
+}
+
+fn diagnostics(ui: &mut egui::Ui, view: &mut View<'_>) {
+    ui.label(RichText::new("Оношилгоо").strong());
+    let exists = view.s.overview.exists;
+    let session = view.s.publish_account().filter(|a| a.has_session);
+    ui.horizontal_wrapped(|ui| {
+        view.run(
+            ui,
+            egui::Button::new("Plan estimate"),
+            exists,
+            "Plan",
+            &[&["plan"]],
+        );
+        view.run(
+            ui,
+            egui::Button::new("Status"),
+            exists,
+            "Status",
+            &[&["status"]],
+        );
+        let ready = exists && session.is_some() && !view.busy;
+        if ui
+            .add_enabled(ready, egui::Button::new("Smoke test"))
+            .on_hover_text("Түр notebook үүсгэж шалгаад устгана")
+            .clicked()
+            && let Some(a) = session
+        {
+            view.actions
+                .push(Action::run("Smoke test", &[&["smoke", &a.id]]));
+        }
+        if ui.add_enabled(ready, egui::Button::new("Probe…")).clicked()
+            && let Some(a) = session
+        {
+            view.actions.push(Action::Confirm(Confirm {
+                title: "Probe ажиллуулах уу?",
+                body: "500-аас олон хүсэлт илгээх тул удаан үргэлжилнэ.",
+                button: "Ажиллуулах",
+                action: Box::new(Action::run("Probe", &[&["probe", &a.id]])),
+            }));
         }
     });
 }
@@ -167,40 +173,59 @@ fn hyprland_config() -> String {
     )
 }
 
-fn hyprland(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    section(ui, "Hyprland");
-    muted(
-        ui,
-        "~/.config/hypr/hyprland.lua дотор нэмнэ. SUPER + N завгүй бол өөр товч сонгоно.",
-    );
+fn hyprland(ui: &mut egui::Ui, view: &mut View<'_>) {
+    ui.label(RichText::new("Hyprland").strong());
+    muted(ui, "~/.config/hypr/hyprland.lua дотор нэмнэ.");
     let config = hyprland_config();
-    ui.add(egui::Label::new(egui::RichText::new(&config).monospace()).wrap());
+    ui.add(egui::Label::new(RichText::new(&config).monospace()).wrap());
     if ui.button("Хуулах").clicked() {
-        actions.push(Action::Copy(config));
+        view.actions.push(Action::Copy(config));
     }
 }
 
-pub fn settings(
-    ui: &mut egui::Ui,
-    s: &Snapshot,
-    forms: &mut Forms,
-    busy: bool,
-    actions: &mut Vec<Action>,
-) {
-    page_title(
+pub fn show(ui: &mut egui::Ui, view: &mut View<'_>) -> bool {
+    frame(
         ui,
-        "Тохиргоо",
-        "Extension, CLI, апп гурав ижил тохиргоо ашиглана.",
-    );
-    card(ui, |ui| folder(ui, s, forms, busy, actions));
-    card(ui, |ui| extension(ui, s, actions));
-    card(ui, |ui| keep_alive(ui, s, actions));
-    card(ui, |ui| backlog(ui, s, forms, actions));
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        card(ui, |ui| hyprland(ui, actions));
-    }
-    muted(
-        ui,
-        "Товчлол: Ctrl+1…4 хуудас · F5 шинэчлэх · Ctrl+Q хаах · баруун товч = буулгах/хуулах",
-    );
+        Some(Icon::Settings),
+        "Settings",
+        None,
+        |_| {},
+        |ui| {
+            let s = view.s;
+            if !s.secret_tool {
+                widgets::section(ui, |ui| {
+                    colored(
+                        ui,
+                        theme::BAD,
+                        "`secret-tool` алга: sudo pacman -S libsecret gnome-keyring",
+                    );
+                });
+            }
+            widgets::section(ui, |ui| extension(ui, view));
+            widgets::rule(ui);
+            for a in &s.accounts {
+                widgets::section(ui, |ui| {
+                    ui.push_id(&a.id, |ui| account(ui, view, a));
+                });
+                widgets::rule(ui);
+            }
+            widgets::section(ui, |ui| diagnostics(ui, view));
+            widgets::rule(ui);
+            if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                widgets::section(ui, |ui| hyprland(ui, view));
+                widgets::rule(ui);
+            }
+            widgets::section(ui, |ui| {
+                muted(
+                    ui,
+                    "F5 шинэчлэх · Ctrl+F хайх · Ctrl+, тохиргоо · Esc хаах · Ctrl+Q гарах",
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Архивын хавтас…")).clicked() {
+                        view.actions.push(Action::Browse);
+                    }
+                });
+            });
+        },
+    )
 }

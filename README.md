@@ -22,12 +22,16 @@ One of:
 cd packaging/arch && makepkg -si       # Arch package
 ```
 
-Then open **Notebooks** from the launcher. The first screen walks through: create the
-archive, connect the Brave extension, save the NotebookLM session, sync, publish.
+Then open **Notebooks** from the launcher. One view: source cards (OpenAI, Google,
+Anthropic, local tools) → Local SQLite → NotebookLM; click a card for its details.
+Web chats are collected by the Brave extension; the app syncs the local tools, builds and
+publishes. Numbers refresh at startup, after each task and on the refresh button.
 `install.sh` registers the native messaging host itself; after `makepkg`, press
-"Холболт бүртгэх" in the app (or run `notebooks extension install`).
+"Холболт бүртгэх" in Settings (or run `notebooks extension install`).
 
-Keys: `Ctrl+1…4` pages, `F5` reload, `Ctrl+Q` close. Right-click any field to paste.
+Keys: `F5` reload, `Ctrl+F` search, `Ctrl+,` settings, `Esc` close a popup, `Ctrl+Q`
+quit. Right-click any field to paste. If the keep-alive timer was enabled before, switch
+it off and on once to get the 8 minute interval.
 
 Hyprland 0.55+ (`~/.config/hypr/hyprland.lua`), optional:
 
