@@ -9,6 +9,15 @@ use crate::{
 
 /// The only verdict that allows notes to be deleted to make room.
 pub const FREED: &str = "freed";
+/// The server accepted a note past the limit, so it cannot refuse one because of
+/// deleted rows either. The publisher keeps to the limit itself.
+pub const UNENFORCED: &str = "limit_not_enforced";
+
+/// Merging is safe for the content in any case (a note goes only after its text was read
+/// back from a source). The verdict decides whether it also makes room.
+pub fn allows_compaction(verdict: Option<&str>) -> bool {
+    matches!(verdict, Some(FREED | UNENFORCED))
+}
 
 const SAMPLE: &str = "========================================\nCONVERSATION: probe\n# Heading\n- item * star\n**bold** <b>html</b> &amp; \\ \"quotes\"\n\n    indented\tTab\nМонгол бичвэр 🚀\nEND";
 
@@ -109,7 +118,11 @@ fn examine(
             "note {} was accepted: the limit was not enforced",
             limits.notes + 1
         ));
-        return Ok("limit_not_enforced");
+        return Ok(if exact {
+            UNENFORCED
+        } else {
+            "content_mismatch"
+        });
     }
     log(format!(
         "note {} refused while {} are live",

@@ -64,6 +64,41 @@ pub trait Remote {
     fn delete_notebook(&mut self, notebook: &str) -> Result<()>;
 }
 
+/// What the RotateCookies endpoint did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rotation {
+    Rotated,
+    Unchanged,
+    /// HTTP status of a refusal; the stored session was not touched.
+    Refused(u16),
+}
+
+/// Rotates a saved session and then opens NotebookLM with it. Both results are returned:
+/// a session can still work when its rotation is refused.
+pub fn keep_alive(account: &str, jar: Jar) -> (Result<Rotation>, Result<()>) {
+    let mut direct = Direct::new(ORIGIN, account, jar);
+    let rotation = direct.rotate_cookies();
+    let checked = direct.fetch_bootstrap_once().map(|_| {
+        direct.verified_rpc = true;
+    });
+    (rotation, checked)
+}
+
+/// Tells a dead session apart from a network or server problem.
+pub fn is_session_error(error: &str) -> bool {
+    is_auth_rejection(error)
+        || error == "NotebookLM session invalid or account unreadable"
+        || error == "NotebookLM account mismatch"
+}
+
+/// The server turned the request away at sign-in, so nothing was applied.
+fn is_auth_rejection(error: &str) -> bool {
+    matches!(
+        error,
+        "NotebookLM session expired" | "NotebookLM HTTP 401" | "NotebookLM HTTP 403"
+    )
+}
+
 #[derive(Debug)]
 pub struct Tokens {
     at: String,
@@ -233,11 +268,18 @@ pub struct Direct {
     verified_rpc: bool,
     last_rotate: Instant,
     retry_waits: [Duration; 4],
+    /// The keyring content as last read or written by this process.
+    stored: String,
+    /// Held while this client may rewrite the saved session.
+    _lock: Option<std::fs::File>,
 }
 
 impl Direct {
     pub fn connect(account: &str) -> Result<Self> {
+        let lock = crate::keepalive::try_session_lock(account)?
+            .ok_or("this Google session is in use by another notebooks process")?;
         let mut direct = Self::new(ORIGIN, account, session::load_cookies(account)?);
+        direct._lock = Some(lock);
         direct.bootstrap()?;
         Ok(direct)
     }
@@ -251,7 +293,10 @@ impl Direct {
             .user_agent(USER_AGENT)
             .build()
             .into();
+        let stored = jar.header();
         Self {
+            stored,
+            _lock: None,
             agent,
             origin: origin.to_owned(),
             account: account.to_owned(),
@@ -345,9 +390,9 @@ impl Direct {
     }
 
     /// Refreshes `__Secure-1PSIDTS` via Google's RotateCookies endpoint when on production origin.
-    pub fn rotate_cookies(&mut self) -> Result<bool> {
+    pub fn rotate_cookies(&mut self) -> Result<Rotation> {
         if self.origin != ORIGIN {
-            return Ok(false);
+            return Ok(Rotation::Unchanged);
         }
         let response = self
             .agent
@@ -359,14 +404,31 @@ impl Direct {
         self.last_rotate = Instant::now();
         // A refused request must never change, let alone persist, the stored session.
         if !response.status().is_success() {
-            return Ok(false);
+            return Ok(Rotation::Refused(response.status().as_u16()));
         }
-        let rotated = self.absorb_cookies(&response);
-        if rotated {
-            self.verified_rpc = true;
-            let _ = session::store_cookies(&self.account, &self.jar.header());
+        if !self.absorb_cookies(&response) {
+            return Ok(Rotation::Unchanged);
         }
-        Ok(rotated)
+        self.verified_rpc = true;
+        let header = self.jar.header();
+        if session::store_cookies(&self.account, &header).is_ok() {
+            self.stored = header;
+        }
+        Ok(Rotation::Rotated)
+    }
+
+    /// After a sign-in rejection: takes a session captured since this run started, else
+    /// rotates the one in hand, and reads new page tokens.
+    fn reauthenticate(&mut self) -> Result<()> {
+        let saved = session::load_cookies(&self.account)?;
+        if saved.header() == self.stored {
+            self.rotate_cookies()?;
+        } else {
+            self.stored = saved.header();
+            self.jar = saved;
+        }
+        self.verified_rpc = false;
+        self.bootstrap()
     }
 
     fn fetch_bootstrap_once(&mut self) -> Result<Tokens> {
@@ -388,7 +450,7 @@ impl Direct {
                 Ok(())
             }
             Err(first_err) if self.origin == ORIGIN => {
-                if self.rotate_cookies().unwrap_or(false) {
+                if matches!(self.rotate_cookies(), Ok(Rotation::Rotated)) {
                     let tokens = self.fetch_bootstrap_once()?;
                     self.tokens = Some(tokens);
                     Ok(())
@@ -401,6 +463,20 @@ impl Direct {
     }
 
     fn rpc(&mut self, method: &str, args: Value, notebook: Option<&str>) -> Result<Value> {
+        match self.rpc_once(method, &args, notebook) {
+            Err(e) if self.origin == ORIGIN && is_auth_rejection(&e.to_string()) => {
+                let tokens = self.tokens.take();
+                if self.reauthenticate().is_err() {
+                    self.tokens = tokens;
+                    return Err(e);
+                }
+                self.rpc_once(method, &args, notebook)
+            }
+            result => result,
+        }
+    }
+
+    fn rpc_once(&mut self, method: &str, args: &Value, notebook: Option<&str>) -> Result<Value> {
         if self.origin == ORIGIN && self.last_rotate.elapsed() >= ROTATE_INTERVAL {
             let _ = self.rotate_cookies();
         }
@@ -438,7 +514,10 @@ impl Drop for Direct {
     fn drop(&mut self) {
         if should_persist_rotated_cookies(&self.origin, self.jar.changed, self.verified_rpc) {
             // Never replace a known session with rotations from a rejected/failed RPC.
-            let _ = session::store_cookies(&self.account, &self.jar.header());
+            // A session captured (or removed) while this ran wins over our rotation.
+            if session::load_cookies(&self.account).is_ok_and(|s| s.header() == self.stored) {
+                let _ = session::store_cookies(&self.account, &self.jar.header());
+            }
         }
     }
 }

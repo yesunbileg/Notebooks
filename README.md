@@ -13,6 +13,30 @@ Archive your AI conversations and memory locally, and prepare them for NotebookL
 
 [User Requirements](docs/USER-REQUIREMENTS.md)
 
+## Desktop app (Linux)
+
+```sh
+cargo build --release --locked -p notebooks -p notebooks-gui
+target/release/notebooks-gui          # needs the `notebooks` CLI beside it or on PATH
+```
+
+Arch Linux: `cd packaging/arch && makepkg -si`. Point the browser's native messaging
+manifest at `/usr/bin/notebooks` if you switch to the packaged binary.
+
+## Archive folder and accounts
+
+```sh
+notebooks home ~/Documents/Memory     # saved; the extension's native host uses it too
+notebooks accounts
+notebooks account default <id>
+notebooks account plan <id> pro       # free|plus|pro|ultra20|ultra30
+notebooks keepalive install           # systemd --user timer, every 10 minutes
+```
+
+`NOTEBOOKS_HOME` still overrides the saved folder. Changing the folder moves no files.
+Rotating a session that a browser still uses may sign that browser out: capture from a
+separate private window and close it before enabling the timer.
+
 ## Sync and publish settings
 
 - `sync` reads only Codex and Agy files that changed since the last run. `NOTEBOOKS_FULL_SYNC=1` reads everything again.

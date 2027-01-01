@@ -1,0 +1,25 @@
+# Builds the checkout this file is in: `cd packaging/arch && makepkg -si`
+pkgname=notebooks
+pkgver=0.3.1
+pkgrel=1
+pkgdesc="Local AI chat archive with NotebookLM publishing (CLI and desktop app)"
+arch=('x86_64')
+url="https://github.com/yesunbileg/Notebooks"
+license=('LicenseRef-unlicensed')
+depends=('gcc-libs' 'libsecret' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
+makedepends=('rustup')
+optdepends=('gnome-keyring: Secret Service provider for the Google session'
+            'systemd: session keep-alive timer')
+options=('!lto')
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked -p notebooks -p notebooks-gui
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/notebooks "$pkgdir/usr/bin/notebooks"
+  install -Dm755 target/release/notebooks-gui "$pkgdir/usr/bin/notebooks-gui"
+  install -Dm644 packaging/notebooks.desktop "$pkgdir/usr/share/applications/notebooks.desktop"
+}

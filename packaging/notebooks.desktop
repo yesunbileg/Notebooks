@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notebooks
+Comment=AI chat archive and NotebookLM publishing
+Exec=notebooks-gui
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;
+StartupWMClass=notebooks

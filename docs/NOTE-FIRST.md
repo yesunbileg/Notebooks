@@ -39,9 +39,9 @@ delete; 490,000 тэмдэгтийн note; Text Source-ийг бүрэн буц�
 
 | Verdict | Утга |
 |---------|------|
-| `freed` | Slot чөлөөлөгдөнө. Зөвхөн энэ үед compaction note устгана. |
+| `freed` | Slot чөлөөлөгдөнө. Compaction хийнэ. |
 | `not_freed` | Soft-delete мөр slot эзэлсээр байна. Архитектурыг өөрчлөх шаардлагатай. |
-| `limit_not_enforced` | API 501 дэх note-ийг авсан; дүгнэх боломжгүй. |
+| `limit_not_enforced` | API 501 дэх note-ийг авсан. Сервер тоолж татгалздаггүй тул compaction хийнэ; 500 (Ultra: 600) хязгаарыг client өөрөө барина. |
 | `content_mismatch` | Бичсэн агуулга яг буцаж уншигдаагүй. |
 | `inconclusive` | Rate limit гэх мэт. Дахин ажиллуул. |
 

@@ -560,6 +560,45 @@ fn probe_tells_freed_slots_from_held_ones() {
     assert_eq!(outcome.verdict, "limit_not_enforced");
 }
 
+/// The live report: the API accepted note 501, the notebook was full and publishing
+/// stopped. Merging must now run, and the client must keep to the limit on its own.
+#[test]
+fn unenforced_limit_still_merges_old_notes_and_keeps_the_cap() {
+    let (_box, mut store) = Sandbox::new("unenforced");
+    let mut fake = Fake::new(100, 5);
+    for (i, id) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        chat(
+            &mut store,
+            id,
+            &[&format!("first-{id}")],
+            1_000 * (i as i64 + 1),
+        );
+    }
+    let mut small = limits(3, 5);
+    small.source_words = 90;
+    store
+        .db
+        .execute(
+            "INSERT INTO nb_probe VALUES(?,'limit_not_enforced','',0)",
+            [ACCOUNT],
+        )
+        .unwrap();
+    let report = publish(&mut store, &mut fake, small).unwrap();
+    assert!(report.sources >= 1 && report.deleted >= 1, "{report:?}");
+    assert!(fake.contents("nb").len() <= 3);
+    let sources: String = fake.books["nb"]
+        .sources
+        .iter()
+        .map(|s| s.2.clone())
+        .collect();
+    assert!(sources.contains("first-a"), "oldest chat kept in a source");
+
+    for verdict in ["not_freed", "content_mismatch", "inconclusive"] {
+        assert!(!probe::allows_compaction(Some(verdict)));
+    }
+    assert!(!probe::allows_compaction(None));
+}
+
 #[test]
 fn plan_counts_notes_and_sources() {
     let (_box, mut store) = Sandbox::new("plan");

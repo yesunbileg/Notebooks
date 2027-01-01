@@ -17,3 +17,8 @@ ureq = "3"
 lto = true
 codegen-units = 1
 strip = true
+
+# The desktop app is built only on request: `cargo build -p notebooks-gui`.
+[workspace]
+members = ["gui"]
+default-members = ["."]

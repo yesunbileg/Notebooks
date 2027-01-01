@@ -429,7 +429,9 @@ impl<R: Remote> Publisher<'_, R> {
 
     fn make_room(&mut self, current: &str) -> Result<()> {
         self.flush()?;
-        self.refresh()?;
+        // Reading every note back is the expensive call: one inventory serves both
+        // the check and the merge.
+        let inventory = self.refresh()?;
         if self.live.len() < self.limits.notes {
             return Ok(());
         }
@@ -442,7 +444,7 @@ impl<R: Remote> Publisher<'_, R> {
                 |r| r.get(0),
             )
             .optional()?;
-        if verdict.as_deref() != Some(crate::probe::FREED) {
+        if !crate::probe::allows_compaction(verdict.as_deref()) {
             return Err(format!(
                 "note slots are full and freeing them is not proven for this account (probe: {}); nothing was deleted. Run `notebooks probe {}`",
                 verdict.as_deref().unwrap_or("never run"),
@@ -454,7 +456,7 @@ impl<R: Remote> Publisher<'_, R> {
             return self.rollover();
         }
         let before = self.live.len();
-        self.compact(current)?;
+        self.compact(current, inventory)?;
         if self.live.len() >= before {
             return Err("compaction did not free a note slot".into());
         }
@@ -462,9 +464,8 @@ impl<R: Remote> Publisher<'_, R> {
     }
 
     /// Merges the longest-unchanged chats, whole, into one text source.
-    fn compact(&mut self, current: &str) -> Result<()> {
-        let contents: HashMap<String, String> = self
-            .refresh()?
+    fn compact(&mut self, current: &str, inventory: Inventory) -> Result<()> {
+        let contents: HashMap<String, String> = inventory
             .live
             .into_iter()
             .map(|n| (n.id, n.content))
@@ -540,6 +541,10 @@ impl<R: Remote> Publisher<'_, R> {
         if members.is_empty() {
             return Err("note slots are full and no chat can be merged safely".into());
         }
+        eprintln!(
+            "Notes are full: merging {} of the oldest into one text source ({words} words)",
+            members.len()
+        );
         let job = self.journal_source(&body, &serde_json::to_string(&members)?)?;
         self.finish_source(job)?;
         Ok(())
@@ -1047,8 +1052,12 @@ pub fn run(
     publisher.resume()?;
     publisher.memory()?;
     publisher.pack()?;
-    for cid in chats(publisher.store)? {
-        publisher.chat(cid)?;
+    let all = chats(publisher.store)?;
+    for (index, cid) in all.iter().enumerate() {
+        if index % 25 == 0 {
+            eprintln!("Publishing chats: {index}/{}", all.len());
+        }
+        publisher.chat(*cid)?;
     }
     publisher.flush()?;
     let notebook = publisher.remote.notebook(&publisher.notebook)?;

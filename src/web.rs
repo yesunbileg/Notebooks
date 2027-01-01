@@ -17,6 +17,12 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     if v["version"] == 1 && v["op"] == "google-session-store" {
         let account = field(v, "account")?;
         crate::session::store_cookies(account, field(v, "cookies")?)?;
+        crate::keepalive::forget(account);
+        // Listed in the app from now on. The session itself is already saved.
+        let _ = crate::config::Config::update(|c| {
+            c.accounts.entry(account.to_owned()).or_default();
+            c.default_account.get_or_insert_with(|| account.to_owned());
+        });
         return Ok(json!({"ok":true,"account":account,"stored":true}));
     }
     let service = match field(v, "service")? {
@@ -191,7 +197,9 @@ fn valid_email(s: &str) -> bool {
             !user.is_empty() && host.contains('.') && !host.contains('@')
         })
 }
-pub fn native(root: &std::path::Path) -> Result<()> {
+/// `root` is asked for every message, so a folder changed in the app applies at once
+/// instead of the running host writing to the old one.
+pub fn native(root: impl Fn() -> Result<std::path::PathBuf>) -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     let mut len = [0; 4];
@@ -208,7 +216,7 @@ pub fn native(root: &std::path::Path) -> Result<()> {
         let mut data = vec![0; size];
         input.read_exact(&mut data)?;
         let result = match serde_json::from_slice::<Value>(&data) {
-            Ok(v) => match import(root, &v) {
+            Ok(v) => match root().and_then(|root| import(&root, &v)) {
                 Ok(ok) => ok,
                 Err(e) => json!({"ok":false,"error":e.to_string()}),
             },

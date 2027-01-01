@@ -62,6 +62,24 @@ pub fn load_cookies(account: &str) -> Result<Jar> {
     Ok(jar)
 }
 
+pub fn has_cookies(account: &str) -> bool {
+    load_cookies(account).is_ok()
+}
+
+pub fn clear_cookies(account: &str) -> Result<()> {
+    check_account(account)?;
+    let ok = Command::new("secret-tool")
+        .args(["clear", "service", SERVICE, "account", account])
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| "secret-tool unavailable")?
+        .success();
+    if !ok {
+        return Err("secret-tool clear failed".into());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Jar {
     cookies: BTreeMap<String, String>,

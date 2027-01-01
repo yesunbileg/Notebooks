@@ -1,5 +1,6 @@
+use crate::config::Config;
+use crate::control::{self, Overview};
 use crate::model::Result;
-use rusqlite::{Connection, OpenFlags};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -116,51 +117,15 @@ impl Drop for RawTerm {
     }
 }
 
-struct LiveStats {
-    notes: i64,
-    sources: i64,
-    sealed: i64,
-    notebooks: i64,
-    account: Option<String>,
-    notebook: Option<String>,
-    publishing: bool,
-}
-
-fn read_stats(root: &Path) -> LiveStats {
-    let publishing = Command::new("pgrep")
-        .args(["-f", "notebooks publish"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    let db_path = root.join(".data/archive.sqlite");
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
-    let count = |sql: &str| {
-        conn.as_ref()
-            .and_then(|c| c.query_row(sql, [], |r| r.get::<_, i64>(0)).ok())
-            .unwrap_or(0)
-    };
-    let one = |sql: &str| {
-        conn.as_ref()
-            .and_then(|c| c.query_row(sql, [], |r| r.get::<_, String>(0)).ok())
-    };
-    LiveStats {
-        notes: count("SELECT count(*) FROM nb_note"),
-        sources: count("SELECT count(*) FROM nb_source"),
-        sealed: count("SELECT count(*) FROM nb_sealed"),
-        notebooks: count("SELECT count(*) FROM nb_notebook"),
-        account: one("SELECT account FROM google_account ORDER BY rowid LIMIT 1")
-            .or_else(|| one("SELECT account FROM nb_notebook ORDER BY rowid DESC LIMIT 1")),
-        notebook: one("SELECT id FROM nb_notebook ORDER BY rowid DESC LIMIT 1"),
-        publishing,
-    }
+fn read_stats(root: &Path) -> Overview {
+    control::overview(root)
 }
 
 fn draw(root: &Path, selected: usize) -> io::Result<()> {
     let st = read_stats(root);
     let mut out = io::stdout();
-    let pub_badge = if st.publishing {
-        format!("{GREEN}● publishing{RESET}")
+    let pub_badge = if st.busy {
+        format!("{GREEN}● busy{RESET}")
     } else {
         format!("{DIM}○ idle{RESET}")
     };
@@ -235,8 +200,8 @@ fn watch_loop(root: &Path) -> Result<()> {
         let st = read_stats(root);
         let elapsed = start.elapsed().as_secs();
         let added = st.notes - start_notes;
-        let state = if st.publishing {
-            format!("{GREEN}● publishing{RESET}")
+        let state = if st.busy {
+            format!("{GREEN}● busy{RESET}")
         } else {
             format!("{GOLD}○ stopped{RESET}")
         };
@@ -263,7 +228,7 @@ fn watch_loop(root: &Path) -> Result<()> {
         {
             break;
         }
-        if !st.publishing && Duration::from_secs(elapsed) > Duration::from_secs(4) {
+        if !st.busy && Duration::from_secs(elapsed) > Duration::from_secs(4) {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -302,7 +267,11 @@ pub fn run(root: &Path) -> Result<()> {
                 }
             }
         }
-        let st = read_stats(root);
+        let mut st = read_stats(root);
+        // Before the first publication the account comes from the settings.
+        st.account = st
+            .account
+            .or_else(|| Config::load().ok().and_then(|c| c.default_account));
         match ITEMS[selected].action {
             Action::Watch => watch_loop(root)?,
             Action::Cli(args) => {
@@ -313,7 +282,9 @@ pub fn run(root: &Path) -> Result<()> {
                 if let Some(acc) = st.account {
                     run_self(&["session".into(), acc]);
                 } else {
-                    println!("\n{RED}No Google account found in DB.{RESET}");
+                    println!(
+                        "\n{RED}No Google account yet: set `notebooks account default <id>`.{RESET}"
+                    );
                     wait_enter();
                 }
             }
@@ -321,11 +292,13 @@ pub fn run(root: &Path) -> Result<()> {
                 if let Some(acc) = st.account {
                     let mut args = vec!["publish".into(), acc];
                     if let Some(nb) = st.notebook {
-                        args.push(nb);
+                        args.push(nb.0);
                     }
                     run_self(&args);
                 } else {
-                    println!("\n{RED}No Google account found in DB.{RESET}");
+                    println!(
+                        "\n{RED}No Google account yet: set `notebooks account default <id>`.{RESET}"
+                    );
                     wait_enter();
                 }
             }
