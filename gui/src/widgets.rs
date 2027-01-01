@@ -149,23 +149,23 @@ pub fn field(
             .margin(Margin::symmetric(8, 5)),
     );
     response.context_menu(|ui| {
-        if ui.button("Буулгах    Ctrl+V").clicked() {
+        if ui.button("Paste    Ctrl+V").clicked() {
             paste_into(ui, &response, text);
         }
         if ui
-            .add_enabled(!text.is_empty(), egui::Button::new("Бүгдийг хуулах"))
+            .add_enabled(!text.is_empty(), egui::Button::new("Copy all"))
             .clicked()
         {
             ui.ctx().copy_text(text.clone());
         }
         if ui
-            .add_enabled(!text.is_empty(), egui::Button::new("Цэвэрлэх"))
+            .add_enabled(!text.is_empty(), egui::Button::new("Clear"))
             .clicked()
         {
             text.clear();
         }
     });
-    if paste_button && ui.button("Буулгах").clicked() {
+    if paste_button && ui.button("Paste").clicked() {
         paste_into(ui, &response, text);
     }
     response

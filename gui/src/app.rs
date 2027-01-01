@@ -451,7 +451,7 @@ impl App {
                 if ui.add(widgets::primary(confirm.button)).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Болих").clicked() {
+                if ui.button("Cancel").clicked() {
                     answer = Some(false);
                 }
             });

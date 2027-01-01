@@ -70,13 +70,13 @@ impl Picker {
             ui.set_width(520.0_f32.min(ctx.content_rect().width() - 60.0));
             ui.heading("Архивын хавтас сонгох");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Дээш").clicked() {
+                if ui.button("Up").clicked() {
                     go = self.current.parent().map(PathBuf::from);
                 }
                 ui.monospace(self.current.display().to_string());
             });
             ui.horizontal_wrapped(|ui| {
-                let path = widgets::field(ui, &mut self.path, "Зам буулгаад Enter", 320.0, true);
+                let path = widgets::field(ui, &mut self.path, "Paste path and press Enter", 320.0, true);
                 if widgets::entered(ui, &path) {
                     let typed = PathBuf::from(self.path.trim());
                     if typed.is_dir() && typed.is_absolute() {
@@ -87,7 +87,7 @@ impl Picker {
                 }
             });
             if ui
-                .checkbox(&mut self.show_hidden, "Нуугдсан хавтас")
+                .checkbox(&mut self.show_hidden, "Hidden folders")
                 .changed()
             {
                 go = Some(self.current.clone());
@@ -108,7 +108,7 @@ impl Picker {
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Шинэ хавтас:");
+                ui.label("New folder:");
                 widgets::field(ui, &mut self.new_name, "", 240.0, false);
             });
             ui.horizontal(|ui| {
@@ -121,12 +121,12 @@ impl Picker {
                     self.current.join(name)
                 };
                 if ui
-                    .add_enabled(valid, widgets::primary("Энэ хавтсыг сонгох"))
+                    .add_enabled(valid, widgets::primary("Select folder"))
                     .clicked()
                 {
                     choice = Choice::Chosen(target);
                 }
-                if ui.button("Болих").clicked() {
+                if ui.button("Cancel").clicked() {
                     choice = Choice::Cancelled;
                 }
             });

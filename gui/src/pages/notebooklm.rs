@@ -48,7 +48,7 @@ fn notebook(ui: &mut egui::Ui, view: &mut View<'_>, account: Option<&AccountView
             .notebooks
             .iter()
             .find(|(id, _)| chosen.as_ref() == Some(id))
-            .map_or("Сонгоогүй", |(_, title)| title);
+            .map_or("None", |(_, title)| title);
         egui::ComboBox::from_id_salt("notebook")
             .selected_text(title)
             .width(220.0_f32.min(ui.available_width() - 60.0))
