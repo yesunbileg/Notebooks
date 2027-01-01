@@ -7,11 +7,32 @@ Archive your AI conversations and memory locally, and prepare them for NotebookL
 - Archive supported AI memory and attachments with hash-checked file storage.
 - Resume interrupted imports with account-specific checkpoints.
 - Verify the database against stored files with `notebooks verify`.
-- Publish to NotebookLM without a browser: one chat per note, old notes merged into verified text sources, "Summ of …" rollover ([v0.3 note first](docs/NOTE-FIRST.md)). Not yet qualified live.
+- Publish to NotebookLM without a browser: the newest 100 chats as one note each, an older never-published backlog packed into verified text sources, old notes merged into sources when slots fill up, "Summ of …" rollover ([v0.3 note first](docs/NOTE-FIRST.md)). Not yet qualified live.
 
 [Detailed documentation](docs/README-full.md)
 
 [User Requirements](docs/USER-REQUIREMENTS.md)
+
+## Sync and publish settings
+
+- `sync` reads only Codex and Agy files that changed since the last run. `NOTEBOOKS_FULL_SYNC=1` reads everything again.
+- `NOTEBOOKS_RECENT_NOTES=<n>` sets how many of the newest chats are always notes (default 100); `all` never packs a backlog.
+- NotebookLM requests are retried after HTTP 429, and reads and updates also after 5xx or a lost connection.
+
+## Benchmark
+
+```sh
+cargo build --release
+node scripts/bench.mjs target/release/notebooks   # [codex sessions] [agy sessions]
+```
+
+2,500 generated sessions (50,000 messages), 4-core Linux, compared with commit `a2d5c8b`:
+
+| `sync`               | Before     | After  |
+| -------------------- | ---------- | ------ |
+| First                | 4.2–4.7 s  | 1.9 s  |
+| Unchanged            | 0.8–0.9 s  | 0.09 s |
+| 1% of files appended | 0.8–0.9 s  | 0.27 s |
 
 ## Development
 

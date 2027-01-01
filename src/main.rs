@@ -10,6 +10,7 @@ mod nblm;
 mod opencode;
 mod probe;
 mod publish;
+mod scan;
 mod session;
 mod store;
 mod summ;
@@ -31,6 +32,22 @@ const USAGE: &str = "usage: notebooks <menu|setup|sync|build|status|verify|plan|
        notebooks smoke <google-account-id>
        notebooks probe <google-account-id>
        notebooks publish <google-account-id> [notebook-id]";
+
+/// `NOTEBOOKS_RECENT_NOTES`: how many of the newest chats are always notes (default 100),
+/// or `all` to never pack a backlog into text sources.
+fn limits() -> model::Result<publish::Limits> {
+    let mut limits = publish::Limits::default();
+    if let Some(value) = std::env::var_os("NOTEBOOKS_RECENT_NOTES") {
+        limits.recent_notes = match value.to_str() {
+            Some("all") => usize::MAX,
+            Some(n) => n
+                .parse()
+                .map_err(|_| "NOTEBOOKS_RECENT_NOTES must be a number or \"all\"")?,
+            None => return Err("NOTEBOOKS_RECENT_NOTES must be a number or \"all\"".into()),
+        };
+    }
+    Ok(limits)
+}
 
 fn root() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("NOTEBOOKS_HOME").filter(|v| !v.is_empty()) {
@@ -76,7 +93,7 @@ fn remote_command(command: &str, account: &str, rest: &[String]) -> Result<ExitC
                 &mut remote,
                 account,
                 rest.first().map(String::as_str),
-                publish::Limits::default(),
+                limits()?,
             )?;
             store.backup()?;
             println!(
@@ -128,7 +145,7 @@ fn run() -> Result<ExitCode> {
         }
         "build" => println!("Built: {}", build::run(&mut Store::open(&root)?)?),
         "plan" => {
-            let limits = publish::Limits::default();
+            let limits = limits()?;
             let p = publish::plan(&Store::open(&root)?, limits)?;
             println!(
                 "Chats: {}\nChat notes: {}\nMemory notes: {}\nNotes: {}/{}\nText sources: {}/{}\nNotebooks: {}\nEstimate for an empty notebook.",

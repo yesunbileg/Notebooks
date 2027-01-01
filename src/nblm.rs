@@ -17,6 +17,16 @@ const RPC_PATH: &str = "/_/LabsTailwindUi/data/batchexecute";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 /// A full inventory of 500 large notes is far above the HTTP client's default limit.
 const MAX_BODY: u64 = 2 << 30;
+/// RPCs that add something (note, text source, notebook). A lost answer may mean it was
+/// added, so these are repeated only after HTTP 429, which rejects the request.
+const CREATES: [&str; 3] = ["CYK0Xb", "izAoDd", "CCqFvf"];
+const RETRY_WAITS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(45),
+];
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
@@ -186,7 +196,10 @@ pub fn parse_notebook(raw: &Value, id: &str) -> Result<Notebook> {
     };
     for source in list {
         sources.push((
-            source[0][0].as_str().ok_or_else(|| unknown("source id missing"))?.to_owned(),
+            source[0][0]
+                .as_str()
+                .ok_or_else(|| unknown("source id missing"))?
+                .to_owned(),
             source[1].as_str().unwrap_or_default().to_owned(),
         ));
     }
@@ -219,6 +232,7 @@ pub struct Direct {
     /// Cookie rotations are persisted only after a successful, parsed RPC response.
     verified_rpc: bool,
     last_rotate: Instant,
+    retry_waits: [Duration; 4],
 }
 
 impl Direct {
@@ -246,6 +260,7 @@ impl Direct {
             request: 100_000,
             verified_rpc: false,
             last_rotate: Instant::now(),
+            retry_waits: RETRY_WAITS,
         }
     }
 
@@ -277,6 +292,58 @@ impl Direct {
             .map_err(|_| "NotebookLM response could not be read")?)
     }
 
+    /// Sends one request, repeating it after 429 and, when `replay` is safe, after a
+    /// server error or a lost connection. A timeout is not repeated.
+    fn exchange(
+        &mut self,
+        what: &str,
+        replay: bool,
+        mut send: impl FnMut(
+            &mut Self,
+        )
+            -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<String> {
+        let mut waits = self.retry_waits.into_iter();
+        loop {
+            let (error, retry_after) = match send(self) {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+                        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+                    match self.read(response) {
+                        Ok(text) => return Ok(text),
+                        // A failed read of a 2xx answer is a connection lost mid-body.
+                        Err(e) if status == 429 || replay && !(300..500).contains(&status) => {
+                            (e, retry_after)
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => {
+                    let lost = matches!(
+                        e,
+                        ureq::Error::Io(_)
+                            | ureq::Error::Protocol(_)
+                            | ureq::Error::ConnectionFailed
+                            | ureq::Error::HostNotFound
+                    );
+                    let error = format!("{what}: NotebookLM request failed").into();
+                    if !(replay && lost) {
+                        return Err(error);
+                    }
+                    (error, None)
+                }
+            };
+            let Some(wait) = waits.next() else {
+                return Err(error);
+            };
+            std::thread::sleep(retry_after.map_or(wait, |after| after.max(wait)));
+        }
+    }
+
     /// Refreshes `__Secure-1PSIDTS` via Google's RotateCookies endpoint when on production origin.
     pub fn rotate_cookies(&mut self) -> Result<bool> {
         if self.origin != ORIGIN {
@@ -303,14 +370,14 @@ impl Direct {
     }
 
     fn fetch_bootstrap_once(&mut self) -> Result<Tokens> {
-        let response = self
-            .agent
-            .get(format!("{}/", self.origin))
-            .header("cookie", self.jar.header())
-            .header("accept", "text/html")
-            .call()
-            .map_err(|_| "NotebookLM request failed")?;
-        let html = self.read(response)?;
+        let html = self.exchange("sign-in page", true, |direct| {
+            direct
+                .agent
+                .get(format!("{}/", direct.origin))
+                .header("cookie", direct.jar.header())
+                .header("accept", "text/html")
+                .call()
+        })?;
         parse_bootstrap(&html, &self.account)
     }
 
@@ -337,29 +404,27 @@ impl Direct {
         if self.origin == ORIGIN && self.last_rotate.elapsed() >= ROTATE_INTERVAL {
             let _ = self.rotate_cookies();
         }
-        let tokens = self
-            .tokens
-            .as_ref()
-            .ok_or("NotebookLM session not started")?;
-        self.request += 100_000;
+        let tokens = self.tokens.take().ok_or("NotebookLM session not started")?;
         let path = notebook.map_or_else(|| "/".to_owned(), |id| format!("/notebook/{id}"));
         let envelope = json!([[[method, args.to_string(), null, "generic"]]]).to_string();
-        let response = self
-            .agent
-            .post(format!("{}{RPC_PATH}", self.origin))
-            .query("rpcids", method)
-            .query("source-path", &path)
-            .query("rt", "c")
-            .query("_reqid", self.request.to_string())
-            .query("bl", &tokens.build)
-            .query("f.sid", &tokens.session)
-            .header("cookie", self.jar.header())
-            .header("origin", &self.origin)
-            .header("x-same-domain", "1")
-            .send_form([("at", tokens.at.as_str()), ("f.req", envelope.as_str())])
-            .map_err(|_| format!("{method}: NotebookLM request failed"))?;
-        let text = self.read(response)?;
-        let parsed = parse_response(&text, method)?;
+        let text = self.exchange(method, !CREATES.contains(&method), |direct| {
+            direct.request += 100_000;
+            direct
+                .agent
+                .post(format!("{}{RPC_PATH}", direct.origin))
+                .query("rpcids", method)
+                .query("source-path", &path)
+                .query("rt", "c")
+                .query("_reqid", direct.request.to_string())
+                .query("bl", &tokens.build)
+                .query("f.sid", &tokens.session)
+                .header("cookie", direct.jar.header())
+                .header("origin", &direct.origin)
+                .header("x-same-domain", "1")
+                .send_form([("at", tokens.at.as_str()), ("f.req", envelope.as_str())])
+        });
+        self.tokens = Some(tokens);
+        let parsed = parse_response(&text?, method)?;
         self.verified_rpc = true;
         Ok(parsed)
     }
@@ -614,5 +679,74 @@ mod tests {
         assert!(seen[1].contains("at=csrf") && seen[1].contains("f.req="));
         assert!(seen[1].to_lowercase().contains("sid=secret"));
         assert!(direct.jar.header().contains("SIDCC=new"));
+    }
+
+    /// Answers one connection per entry; `None` drops it without a reply.
+    fn serve(replies: Vec<Option<(u16, String)>>) -> (Direct, std::thread::JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut served = 0;
+            for reply in replies {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let (mut line, mut length) = (String::new(), 0);
+                while line != "\r\n" {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                served += 1;
+                if let Some((status, body)) = reply {
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+            served
+        });
+        let mut direct = Direct::new(&origin, ACCOUNT, Jar::parse("SID=secret"));
+        direct.retry_waits = [Duration::ZERO; 4];
+        direct.tokens = Some(Tokens {
+            at: "a".into(),
+            build: "b".into(),
+            session: "s".into(),
+        });
+        (direct, server)
+    }
+
+    #[test]
+    fn retries_reads_after_server_errors_and_creates_only_after_429() {
+        let created = || Some((200, frame("CYK0Xb", &json!([["note-1"]]))));
+        let busy = |status| Some((status, String::new()));
+
+        let (mut direct, server) = serve(vec![busy(429), created()]);
+        assert_eq!(direct.create_note("nb").unwrap(), "note-1");
+        assert_eq!(server.join().unwrap(), 2);
+
+        for lost in [busy(503), None] {
+            let (mut direct, server) = serve(vec![lost.clone()]);
+            assert!(direct.create_note("nb").is_err());
+            assert_eq!(server.join().unwrap(), 1);
+
+            let list = Some((200, frame("cFji9", &Value::Null)));
+            let (mut direct, server) = serve(vec![lost, list]);
+            assert!(direct.notes("nb").unwrap().live.is_empty());
+            assert_eq!(server.join().unwrap(), 2);
+        }
+
+        // Gives up after four repeats; a client error is never repeated.
+        let (mut direct, server) = serve(vec![busy(429); 5]);
+        assert!(direct.notes("nb").unwrap_err().to_string().contains("429"));
+        assert_eq!(server.join().unwrap(), 5);
+        let (mut direct, server) = serve(vec![busy(403)]);
+        assert!(direct.notes("nb").is_err());
+        assert_eq!(server.join().unwrap(), 1);
     }
 }

@@ -253,6 +253,7 @@ fn limits(notes: usize, sources: usize) -> Limits {
         note_units: 2_000,
         source_words: 100_000,
         batch: 2,
+        recent_notes: usize::MAX,
     }
 }
 
@@ -666,4 +667,96 @@ fn same_source_accepts_live_notebooklm_markdown_and_entity_normalization() {
     let sent = "========================================\nCONVERSATION: probe\n# Heading\n- item * star\n**bold** <b>html</b> &amp; \\ \"quotes\"\n\n    indented\tTab\nМонгол бичвэр 🚀\nEND";
     let read = "========================================   CONVERSATION: probe Heading item * star   bold   <b> html </b>  & \\ \"quotes\" indented\tTab   Монгол бичвэр 🚀   END";
     assert!(same_source(sent, read));
+}
+
+fn packing(recent_notes: usize) -> Limits {
+    let mut limits = limits(20, 10);
+    limits.source_words = 200;
+    limits.recent_notes = recent_notes;
+    limits
+}
+
+fn five_chats(store: &mut Store) {
+    for (i, id) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        let text = format!("unique-{id}");
+        chat(store, id, &[&text], 1_000 * (i as i64 + 1));
+    }
+}
+
+#[test]
+fn an_old_backlog_becomes_text_sources_and_the_newest_chats_stay_notes() {
+    let (_box, mut store) = Sandbox::new("backlog");
+    let mut fake = Fake::new(20, 10);
+    five_chats(&mut store);
+    let planned = plan(&store, packing(2)).unwrap();
+    let first = publish(&mut store, &mut fake, packing(2)).unwrap();
+    assert_eq!((first.created, first.deleted), (2, 0));
+    assert!(first.sources >= 1);
+    assert_eq!(
+        (planned.chats, planned.notes, planned.sources),
+        (5, 2, first.sources)
+    );
+    let notes = fake.contents("nb").join("\n");
+    assert!(notes.contains("unique-d") && notes.contains("unique-e"));
+    assert!(!notes.contains("unique-c"));
+
+    let before = fake.mutations;
+    publish(&mut store, &mut fake, packing(2)).unwrap();
+    assert_eq!(
+        fake.mutations, before,
+        "packed chats are not a backlog again"
+    );
+
+    // A packed chat that continues gets a note with only the new message.
+    chat(&mut store, "a", &["unique-a", "later-a"], 1_000);
+    let next = publish(&mut store, &mut fake, packing(2)).unwrap();
+    assert_eq!((next.created, next.sources), (1, 0));
+    assert_eq!(fake.everything().matches("unique-a").count(), 1);
+    assert!(fake.contents("nb").iter().any(|c| c.contains("later-a")));
+}
+
+#[test]
+fn a_backlog_too_small_for_a_source_or_unreadable_stays_in_notes() {
+    let (_box, mut store) = Sandbox::new("backlog-small");
+    let mut fake = Fake::new(20, 10);
+    five_chats(&mut store);
+    let mut roomy = packing(2);
+    roomy.source_words = 100_000;
+    let report = publish(&mut store, &mut fake, roomy).unwrap();
+    assert_eq!((report.created, report.sources), (5, 0));
+
+    let (_box, mut store) = Sandbox::new("backlog-corrupt");
+    let mut fake = Fake::new(20, 10);
+    fake.corrupt_sources = true;
+    five_chats(&mut store);
+    let report = publish(&mut store, &mut fake, packing(2)).unwrap();
+    assert_eq!((report.created, report.sources), (5, 0));
+    assert_eq!(report.conflicts.len(), 1);
+    assert!(fake.books["nb"].sources.is_empty());
+}
+
+#[test]
+fn a_few_small_chats_before_a_large_one_do_not_stop_packing() {
+    let (_box, mut store) = Sandbox::new("backlog-gap");
+    let mut fake = Fake::new(20, 10);
+    chat(&mut store, "small", &["tiny"], 1_000);
+    // One-letter words keep the chat in one part and close to the source limit.
+    let large = "w ".repeat(900);
+    chat(&mut store, "large", &[&large], 2_000);
+    chat(&mut store, "new", &["fresh"], 3_000);
+    let mut engine = packing(1);
+    // "small" alone is under a tenth, and "large" does not fit next to it.
+    engine.source_words = 960;
+    engine.note_units = 10_000;
+    let report = publish(&mut store, &mut fake, engine).unwrap();
+    assert_eq!(report.sources, 1);
+    assert!(fake.books["nb"].sources[0].2.contains("Chat large"));
+    assert!(fake.contents("nb").iter().any(|c| c.contains("tiny")));
+}
+
+#[test]
+fn crash_during_backlog_packing_resumes() {
+    let mut engine = packing(2);
+    engine.notes = 3;
+    crash_sweep("crash-backlog", engine, 10);
 }

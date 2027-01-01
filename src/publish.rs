@@ -1,5 +1,6 @@
-//! Note-first publication: one chat is one note; the oldest notes are merged into text
-//! sources when the note slots are full; a full notebook rolls over into "Summ of …".
+//! Note-first publication: one chat is one note; a backlog of older, never published chats
+//! goes straight into text sources; the oldest notes are merged into text sources when the
+//! note slots are full; a full notebook rolls over into "Summ of …".
 //!
 //! Every remote change is journaled first and counted only after it is read back. A note
 //! is deleted only after its whole content was verified inside a text source.
@@ -29,6 +30,9 @@ pub struct Limits {
     pub source_words: usize,
     /// Note writes between two read-back checkpoints.
     pub batch: usize,
+    /// Newest chats that are always notes. Older ones that were never published are
+    /// packed into text sources; `usize::MAX` turns packing off.
+    pub recent_notes: usize,
 }
 
 impl Default for Limits {
@@ -39,6 +43,7 @@ impl Default for Limits {
             note_units: build::LIMIT,
             source_words: 490_000,
             batch: 100,
+            recent_notes: 100,
         }
     }
 }
@@ -127,17 +132,17 @@ pub(crate) fn source_matches(
 }
 
 /// Adds a text source once: an earlier copy with the same title is verified and reused.
-/// A copy that does not read back exactly is removed again.
+/// A copy that does not read back exactly is removed again and `None` is returned.
 fn ensure_source(
     remote: &mut impl Remote,
     notebook: &str,
     title: &str,
     body: &str,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let existing = remote.notebook(notebook)?.sources;
     for (id, _) in existing.iter().filter(|(_, t)| t == title) {
         if source_matches(remote, notebook, id, body)? {
-            return Ok(id.clone());
+            return Ok(Some(id.clone()));
         }
         // The title carries our content hash, so this is our own incomplete upload.
         remote.delete_source(notebook, id)?;
@@ -145,9 +150,13 @@ fn ensure_source(
     let id = remote.add_text(notebook, title, body)?;
     if !source_matches(remote, notebook, &id, body)? {
         remote.delete_source(notebook, &id)?;
-        return Err(format!("read-back of \"{title}\" differs; it was removed, notes kept").into());
+        return Ok(None);
     }
-    Ok(id)
+    Ok(Some(id))
+}
+
+fn differs(title: &str) -> String {
+    format!("read-back of \"{title}\" differs; it was removed, notes kept")
 }
 
 /// Notes of one chat, considered for merging.
@@ -156,6 +165,18 @@ struct Chat {
     /// `(row, text for the source)`
     notes: Vec<(i64, String)>,
     intact: bool,
+}
+
+/// A chat part carried by a text source instead of a note: `(key, items, part)`.
+type Packed = (String, String, i64);
+
+/// Whole chats that fill one text source.
+#[derive(Default)]
+struct Batch {
+    body: String,
+    members: Vec<Packed>,
+    chats: usize,
+    words: usize,
 }
 
 /// `(key, remote id, published sha, items, part, title)`
@@ -519,6 +540,13 @@ impl<R: Remote> Publisher<'_, R> {
         if members.is_empty() {
             return Err("note slots are full and no chat can be merged safely".into());
         }
+        let job = self.journal_source(&body, &serde_json::to_string(&members)?)?;
+        self.finish_source(job)?;
+        Ok(())
+    }
+
+    /// Journals a text source before anything is sent.
+    fn journal_source(&mut self, body: &str, members: &str) -> Result<i64> {
         let sha = sha256_hex(body.as_bytes());
         self.store.db.execute(
             "INSERT INTO nb_source(notebook,title,sha,body,members,state) VALUES(?,?,?,?,?,'adding')",
@@ -527,14 +555,39 @@ impl<R: Remote> Publisher<'_, R> {
                 format!("NB Archive {}", &sha[..12]),
                 sha,
                 body,
-                serde_json::to_string(&members)?
+                members
             ],
         )?;
-        self.finish_source(self.store.db.last_insert_rowid())
+        Ok(self.store.db.last_insert_rowid())
     }
 
-    /// Runs a journaled compaction to its end; safe to repeat after any interruption.
-    fn finish_source(&mut self, job: i64) -> Result<()> {
+    /// Sends the backlog as text sources, keeping some source slots for compaction.
+    fn pack(&mut self) -> Result<()> {
+        let chats = backlog(self.store, self.limits)?;
+        if chats.is_empty() {
+            return Ok(());
+        }
+        let reserve = (self.limits.sources / 10).max(1);
+        let mut used = self.remote.notebook(&self.notebook)?.sources.len();
+        let mut queue = chats.as_slice();
+        while used + reserve < self.limits.sources {
+            let Some(batch) = next_batch(self.store, &mut queue, self.limits)? else {
+                break;
+            };
+            let job = self.journal_source(&batch.body, &serde_json::to_string(&batch.members)?)?;
+            // Not readable as sent: these chats are published as notes instead.
+            if !self.finish_source(job)? {
+                break;
+            }
+            used += 1;
+        }
+        Ok(())
+    }
+
+    /// Runs a journaled text source to its end; safe to repeat after any interruption.
+    /// `false`: a backlog source did not read back and was dropped, so nothing covers
+    /// its chats yet.
+    fn finish_source(&mut self, job: i64) -> Result<bool> {
         let (title, body, members, state): (String, String, String, String) =
             self.store.db.query_row(
                 "SELECT title,body,members,state FROM nb_source WHERE id=?",
@@ -542,13 +595,35 @@ impl<R: Remote> Publisher<'_, R> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
         // Verified again on every attempt: notes are only deleted while the copy is whole.
-        let source = ensure_source(self.remote, &self.notebook, &title, &body)?;
+        let backlog = serde_json::from_str::<Vec<Packed>>(&members).ok();
+        let Some(source) = ensure_source(self.remote, &self.notebook, &title, &body)? else {
+            if backlog.is_none() {
+                return Err(differs(&title).into());
+            }
+            self.store
+                .db
+                .execute("DELETE FROM nb_source WHERE id=?", [job])?;
+            self.report.conflicts.push(format!(
+                "{}; publishing those chats as notes",
+                differs(&title)
+            ));
+            return Ok(false);
+        };
         self.store.db.execute(
             "UPDATE nb_source SET remote_id=?, state='verified' WHERE id=?",
             params![source, job],
         )?;
         if state == "adding" {
             self.report.sources += 1;
+        }
+        if let Some(packed) = backlog {
+            let tx = self.store.db.transaction()?;
+            for (key, items, part) in packed {
+                seal(&tx, &key, &items, part)?;
+            }
+            tx.execute("UPDATE nb_source SET state='done' WHERE id=?", [job])?;
+            tx.commit()?;
+            return Ok(true);
         }
         self.refresh()?;
         let members: Vec<i64> = serde_json::from_str(&members)?;
@@ -600,7 +675,7 @@ impl<R: Remote> Publisher<'_, R> {
         }
         tx.execute("UPDATE nb_source SET state='done' WHERE id=?", [job])?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Starts "Summ of <notebook>" with a summary; the old notebook stays as it is.
@@ -667,7 +742,9 @@ impl<R: Remote> Publisher<'_, R> {
                 i + 1,
                 &sha256_hex(piece.as_bytes())[..12]
             );
-            ensure_source(self.remote, &new, &name, piece)?;
+            if ensure_source(self.remote, &new, &name, piece)?.is_none() {
+                return Err(differs(&name).into());
+            }
         }
 
         // Everything verified in the old notebook is covered; later messages go to the new one.
@@ -706,6 +783,13 @@ impl<R: Remote> Publisher<'_, R> {
         }
         self.refresh()?;
         self.recover()?;
+        if self.limits.recent_notes == usize::MAX {
+            // Packing was turned off: forget backlog sources that never completed.
+            self.store.db.execute(
+                "DELETE FROM nb_source WHERE state<>'done' AND members LIKE '[[%'",
+                [],
+            )?;
+        }
         let jobs: Vec<i64> = self
             .store
             .db
@@ -845,6 +929,60 @@ fn chats(store: &Store) -> Result<Vec<i64>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Never published chats older than the newest `recent_notes`, oldest first.
+fn backlog(store: &Store, limits: Limits) -> Result<Vec<i64>> {
+    let mut all = chats(store)?;
+    all.truncate(all.len().saturating_sub(limits.recent_notes));
+    let mut published = store.db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM nb_note WHERE key=?1)
+             OR EXISTS(SELECT 1 FROM nb_sealed_part WHERE key=?1)",
+    )?;
+    let mut out = Vec::with_capacity(all.len());
+    for cid in all {
+        if !published.query_row([format!("chat:{cid}")], |r| r.get::<_, bool>(0))? {
+            out.push(cid);
+        }
+    }
+    Ok(out)
+}
+
+/// Takes whole chats off `queue` until the next one no longer fits. A chat too large for
+/// any source stays a note, and so does a run of chats that would not fill a tenth of a
+/// source: that is not worth one of the few source slots.
+fn next_batch(store: &Store, queue: &mut &[i64], limits: Limits) -> Result<Option<Batch>> {
+    let mut batch = Batch::default();
+    while let Some((&cid, rest)) = queue.split_first() {
+        let key = format!("chat:{cid}");
+        let (_, parts) = chat_parts(store, cid, limits.note_units)?;
+        let mut body = String::new();
+        let mut members = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let title = note_title(store, cid, part.number)?;
+            let text = text::clean(&part.text);
+            body.push_str(&format!("=== NOTE: {title} ===\n{}\n\n", text.trim_end()));
+            let items = json!({"m": part.ids, "f": part.links}).to_string();
+            members.push((key.clone(), items, part.number));
+        }
+        let words = body.split_whitespace().count();
+        if batch.words + words > limits.source_words && batch.chats > 0 {
+            if batch.words >= limits.source_words / 10 {
+                break;
+            }
+            // Too little before a large chat: leave it to notes and start over.
+            batch = Batch::default();
+        }
+        *queue = rest;
+        if members.is_empty() || words > limits.source_words {
+            continue;
+        }
+        batch.body.push_str(&body);
+        batch.members.append(&mut members);
+        batch.words += words;
+        batch.chats += 1;
+    }
+    Ok((batch.chats > 0 && batch.words >= limits.source_words / 10).then_some(batch))
+}
+
 pub fn run(
     store: &mut Store,
     remote: &mut impl Remote,
@@ -908,6 +1046,7 @@ pub fn run(
     };
     publisher.resume()?;
     publisher.memory()?;
+    publisher.pack()?;
     for cid in chats(publisher.store)? {
         publisher.chat(cid)?;
     }
@@ -962,8 +1101,23 @@ pub fn plan(store: &Store, limits: Limits) -> Result<Plan> {
         sources: 0,
         notebooks: 1,
     };
-    for cid in chats(store)? {
+    let chats = chats(store)?;
+    let waiting = backlog(store, limits)?;
+    let mut queued = waiting.as_slice();
+    let mut packed = HashSet::new();
+    while plan.sources + (limits.sources / 10).max(1) < limits.sources {
+        let Some(batch) = next_batch(store, &mut queued, limits)? else {
+            break;
+        };
+        plan.sources += 1;
+        plan.chats += batch.chats;
+        packed.extend(batch.members.into_iter().map(|m| m.0));
+    }
+    for cid in chats {
         let key = format!("chat:{cid}");
+        if packed.contains(&key) {
+            continue;
+        }
         let parts = build::render(&store.db, cid, Select::Unsealed(&key), 1, limits.note_units)?;
         if parts.is_empty() {
             continue;

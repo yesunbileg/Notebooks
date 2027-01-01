@@ -370,3 +370,117 @@ fn execution_history_preserves_prompt_fallback_and_replays_once() {
     assert_eq!(docs.len(), 1);
     assert!(docs[0].contains("user prompt") && !docs[0].contains("PRIVATE"));
 }
+
+#[test]
+fn unchanged_files_are_not_read_again_and_a_changed_thread_is_read_whole() {
+    let sandbox = Sandbox::new("unchanged");
+    let sessions = sandbox.0.join("codex/sessions/2026");
+    let first = sessions.join("a.jsonl");
+    append(&first, META);
+    append(&first, &message("user", "one"));
+    // Parsing this file prints a warning, which shows whether it was read.
+    append(&first, "{\"torn\":\n");
+    let second = sessions.join("b.jsonl");
+    append(&second, META);
+    append(&second, &message("assistant", "two"));
+
+    assert!(sandbox.run("setup").0);
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 2  Changed: 0  Skipped: 0"),
+        "{output}"
+    );
+    assert!(output.contains("torn line"), "{output}");
+
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 0  Changed: 0  Skipped: 2"),
+        "{output}"
+    );
+    assert!(!output.contains("torn line"), "{output}");
+
+    // Nothing was written, so the backup is not copied again.
+    let backup = sandbox.0.join("Memory/backups/archive.sqlite");
+    let modified = || fs::metadata(&backup).unwrap().modified().unwrap();
+    let before = modified();
+    assert!(sandbox.run("sync").0);
+    assert_eq!(modified(), before);
+
+    // A rename in the thread index reaches the archive without reading the rollouts.
+    let index = rusqlite::Connection::open(sandbox.0.join("codex/state_5.sqlite")).unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE threads(id TEXT, name TEXT, title TEXT, first_user_message TEXT, created_at INTEGER);
+             INSERT INTO threads VALUES('s1','Renamed','Renamed','one',1);",
+        )
+        .unwrap();
+    let (ok, output) = sandbox.run("sync");
+    assert!(ok && !output.contains("torn line"), "{output}");
+    assert_ne!(modified(), before);
+    for archive in [
+        "Memory/.data/archive.sqlite",
+        "Memory/backups/archive.sqlite",
+    ] {
+        let title: String = rusqlite::Connection::open(sandbox.0.join(archive))
+            .unwrap()
+            .query_row("SELECT title FROM conversation", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Renamed");
+    }
+
+    // One file of the thread grows: its unchanged sibling is read again with it.
+    append(&second, &message("user", "three"));
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 1  Changed: 0  Skipped: 2"),
+        "{output}"
+    );
+    assert!(output.contains("torn line"), "{output}");
+
+    // A lost raw copy is written again.
+    let raw = sandbox
+        .0
+        .join("Memory/.data/raw/codex-local/sessions__2026__a.jsonl");
+    fs::remove_file(&raw).unwrap();
+    assert!(sandbox.run("sync").0);
+    assert_eq!(fs::read(&raw).unwrap(), fs::read(&first).unwrap());
+}
+
+#[test]
+fn an_unchanged_agy_session_keeps_its_live_copy_over_an_older_backup() {
+    let sandbox = Sandbox::new("agy-unchanged");
+    let step = |index: usize, text: &str| {
+        format!(
+            "{{\"step_index\":{index},\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-19T01:10:20Z\",\"content\":\"{text}\"}}\n"
+        )
+    };
+    let transcript = |root: &str| {
+        let logs = sandbox.0.join(root).join("brain/a1/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        logs.join("transcript_full.jsonl")
+    };
+    let backup = transcript("agy/backups/old");
+    append(&transcript("agy"), &step(0, "new text"));
+    append(&backup, &step(0, "old text"));
+    append(&backup, &step(1, "only in the backup"));
+
+    assert!(sandbox.run("setup").0);
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 2  Changed: 0  Skipped: 0"),
+        "{output}"
+    );
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 0  Changed: 0  Skipped: 2"),
+        "{output}"
+    );
+
+    // Only the backup changes: the live copy is read again and still wins.
+    append(&backup, &step(2, "later"));
+    let (ok, output) = sandbox.run("sync");
+    assert!(
+        ok && output.contains("New: 1  Changed: 0  Skipped: 2"),
+        "{output}"
+    );
+}

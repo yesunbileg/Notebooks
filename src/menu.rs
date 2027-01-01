@@ -164,9 +164,9 @@ fn draw(root: &Path, selected: usize) -> io::Result<()> {
     } else {
         format!("{DIM}○ idle{RESET}")
     };
-    write!(
+    writeln!(
         out,
-        "{CLEAR}\n  {BOLD}{RED}NOTEBOOKS{RESET}  {DIM}v{}{RESET}\n",
+        "{CLEAR}\n  {BOLD}{RED}NOTEBOOKS{RESET}  {DIM}v{}{RESET}",
         env!("CARGO_PKG_VERSION")
     )?;
     write!(
@@ -176,23 +176,16 @@ fn draw(root: &Path, selected: usize) -> io::Result<()> {
     )?;
     for (idx, item) in ITEMS.iter().enumerate() {
         if idx == selected {
-            write!(
+            writeln!(
                 out,
-                "  {BOLD}{RED}▸{RESET} {BOLD}{GOLD}{:<20}{RESET} {CYAN}{}{RESET}\n",
+                "  {BOLD}{RED}▸{RESET} {BOLD}{GOLD}{:<20}{RESET} {CYAN}{}{RESET}",
                 item.label, item.hint
             )?;
         } else {
-            write!(
-                out,
-                "    {DIM}{:<20} {}{RESET}\n",
-                item.label, item.hint
-            )?;
+            writeln!(out, "    {DIM}{:<20} {}{RESET}", item.label, item.hint)?;
         }
     }
-    write!(
-        out,
-        "\n  {DIM}↑/↓ or j/k · Enter · 1-9 · q quit{RESET}\n"
-    )?;
+    writeln!(out, "\n  {DIM}↑/↓ or j/k · Enter · 1-9 · q quit{RESET}")?;
     out.flush()
 }
 
@@ -252,11 +245,15 @@ fn watch_loop(root: &Path) -> Result<()> {
             out,
             "{CLEAR}\n  {BOLD}{RED}WATCH PUBLISH{RESET}  {state}\n\n"
         )?;
-        write!(out, "  {DIM}notes  :{RESET} {BOLD}{GOLD}{}{RESET}  (+{added})\n", st.notes)?;
-        write!(out, "  {DIM}sources:{RESET} {BOLD}{}{RESET}\n", st.sources)?;
-        write!(out, "  {DIM}sealed :{RESET} {BOLD}{}{RESET}\n", st.sealed)?;
+        writeln!(
+            out,
+            "  {DIM}notes  :{RESET} {BOLD}{GOLD}{}{RESET}  (+{added})",
+            st.notes
+        )?;
+        writeln!(out, "  {DIM}sources:{RESET} {BOLD}{}{RESET}", st.sources)?;
+        writeln!(out, "  {DIM}sealed :{RESET} {BOLD}{}{RESET}", st.sealed)?;
         write!(out, "  {DIM}elapsed:{RESET} {}s\n\n", elapsed)?;
-        write!(out, "  {DIM}press q or Enter to return{RESET}\n")?;
+        writeln!(out, "  {DIM}press q or Enter to return{RESET}")?;
         out.flush()?;
 
         let mut b = [0u8; 1];

@@ -93,7 +93,22 @@ async function claude(operation, expected, id, envelope) {
     return r.json();
   };
 
-  const { account } = await get(boot);
+  // boundInvoke identifies the account before every operation and the operation checks it
+  // again, so these two may reuse an answer up to 5 s old. The check made after reading
+  // data is always a fresh request, and it refreshes the cached answer.
+  const bootstrap = async () => {
+    const at = Date.now();
+    const { account } = await get(boot);
+    window.__notebooksBoot = { url: boot.href, at, account };
+    return account;
+  };
+  const verifyAccount = async () =>
+    assert((await bootstrap())?.uuid === account.uuid, "Account switched");
+  const cached = window.__notebooksBoot;
+  const account =
+    operation !== "account-info" && cached?.url === boot.href && Date.now() - cached.at < 5000
+      ? cached.account
+      : await bootstrap();
   assert(
     boot.pathname.split("/")[3] === org &&
       account?.uuid &&
@@ -120,7 +135,8 @@ async function claude(operation, expected, id, envelope) {
     const r = await fetch(url, { redirect: "error", cache: "no-store", ...timeoutOpt() });
     if (r.status !== 200) throw httpError(r.status, r.headers.get("retry-after"));
     const blob = await r.blob();
-    assert(blob.size === size && (await get(boot)).account.uuid === account.uuid);
+    assert(blob.size === size);
+    await verifyAccount();
     const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
     const sha = Array.from(new Uint8Array(digest), v => v.toString(16).padStart(2, "0")).join("");
     const meta = { op: "file", version: 1, service: "claude", account: key, id: cid, mid, name, size, at, sha };
@@ -139,7 +155,7 @@ async function claude(operation, expected, id, envelope) {
       (profile.conversation_preferences === null || typeof profile.conversation_preferences === "string") &&
         typeof snapshot.memory === "string",
     );
-    assert((await get(boot)).account.uuid === account.uuid);
+    await verifyAccount();
     return {
       op: "memory",
       service: "claude",
@@ -237,7 +253,7 @@ async function claude(operation, expected, id, envelope) {
       }
     }
 
-    assert((await get(boot)).account.uuid === account.uuid);
+    await verifyAccount();
     return [...ids.values()];
   }
 
@@ -329,7 +345,7 @@ async function claude(operation, expected, id, envelope) {
       path: f.path,
     });
   }
-  assert((await get(boot)).account.uuid === account.uuid);
+  await verifyAccount();
   return {
     version: 1,
     service: "claude",

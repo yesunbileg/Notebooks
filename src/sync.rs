@@ -2,8 +2,10 @@
 
 use crate::build::write_atomic;
 use crate::model::{Conversation, Result, sha256_hex, title_from};
+use crate::scan::{Cache, Source, parallel};
 use crate::store::{Counts, Store, private_dir};
 use crate::{agy, codex, memory, opencode};
+use rusqlite::params;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -22,15 +24,41 @@ impl Report {
         eprintln!("Failed: {what}: {error}");
     }
 
-    fn save(&mut self, store: &mut Store, what: &str, parsed: Result<Option<Conversation>>) {
+    /// Returns `false` when the conversation could not be saved.
+    fn save(
+        &mut self,
+        store: &mut Store,
+        what: &str,
+        parsed: Result<Option<Conversation>>,
+    ) -> bool {
         match parsed.and_then(|c| c.map(|c| store.save(&c)).transpose()) {
             Ok(counts) => {
                 let counts = counts.unwrap_or_default();
                 self.counts.new += counts.new;
                 self.counts.changed += counts.changed;
                 self.counts.skipped += counts.skipped;
+                true
             }
-            Err(e) => self.fail(what, e),
+            Err(e) => {
+                self.fail(what, e);
+                false
+            }
+        }
+    }
+
+    /// A conversation whose files did not change: its messages count as skipped.
+    fn unchanged(&mut self, store: &Store, service: &str, id: &str) {
+        let stored = store
+            .db
+            .prepare_cached(
+                "SELECT count(DISTINCT m.native_id) FROM message m
+                 JOIN conversation c ON c.id=m.conversation_id
+                 WHERE c.service=?1 AND c.account='local' AND c.native_id=?2",
+            )
+            .and_then(|mut q| q.query_row([service, id], |r| r.get::<_, usize>(0)));
+        match stored {
+            Ok(count) => self.counts.skipped += count,
+            Err(e) => self.fail(id, e),
         }
     }
 }
@@ -60,9 +88,13 @@ fn rollout_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn raw_enabled() -> bool {
+    env::var_os("NOTEBOOKS_LOCAL_RAW").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
 /// Keeps a raw copy. A rewritten (not merely appended) source never overwrites the old copy.
 fn keep_raw(dir: &Path, name: &str, raw: &[u8]) -> Result<()> {
-    if env::var_os("NOTEBOOKS_LOCAL_RAW").as_deref() == Some(std::ffi::OsStr::new("0")) {
+    if !raw_enabled() {
         return Ok(());
     }
     let target = dir.join(name);
@@ -155,29 +187,74 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     }
     files.sort();
 
-    // A thread may be spread over several files, so gather before saving.
-    let mut found: BTreeMap<String, Conversation> = BTreeMap::new();
-    let mut names = Vec::with_capacity(files.len());
+    let cache = Cache::load(&store.db)?;
+    let checked = raw_enabled().then_some(raw_dir.as_path());
     let mut name_uuids = HashSet::new();
+    let mut names = Vec::with_capacity(files.len());
+    let mut sources = Vec::with_capacity(files.len());
+    let (mut stale, mut fresh) = (Vec::new(), Vec::new());
     for path in files {
-        let what = path.display().to_string();
-        let snap = snapshot_name(&roots, &path);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let read = fs::read(&path).map_err(Into::into).and_then(|bytes| {
-            keep_raw(&raw_dir, &snap, &bytes)?;
-            codex::parse(&codex::decode(&path, bytes)?)
-        });
         extract_uuids(&name, &mut name_uuids);
         names.push(name.into_owned());
-        match read {
-            Ok(Some(part)) => match found.get_mut(&part.id) {
-                Some(whole) => whole.messages.extend(part.messages),
-                None => {
-                    found.insert(part.id.clone(), part);
+        let source = Cache::source(path);
+        if cache.unchanged(&source, checked) {
+            fresh.push(sources.len());
+        } else {
+            stale.push(sources.len());
+        }
+        sources.push(source);
+    }
+
+    let read = |index: &usize| {
+        let path = &sources[*index].path;
+        let snap = snapshot_name(&roots, path);
+        let parsed = fs::read(path)
+            .map_err(Into::into)
+            .and_then(|bytes| {
+                keep_raw(&raw_dir, &snap, &bytes)?;
+                codex::parse(&codex::decode(path, bytes)?)
+            })
+            .map_err(|e: Box<dyn std::error::Error>| e.to_string());
+        (*index, snap, parsed)
+    };
+    let mut parts = parallel(&stale, read);
+    // A thread may span several files: one changed file means reading all of them.
+    let dirty: HashSet<&str> = parts
+        .iter()
+        .filter_map(|(_, _, parsed)| Some(parsed.as_ref().ok()?.as_ref()?.id.as_str()))
+        .chain(stale.iter().filter_map(|&i| cache.thread(&sources[i])))
+        .collect();
+    let mut unchanged = HashSet::new();
+    let mut siblings = Vec::new();
+    for index in fresh {
+        match cache.thread(&sources[index]) {
+            Some(id) if dirty.contains(id) => siblings.push(index),
+            Some(id) => {
+                unchanged.insert(id);
+            }
+            None => {}
+        }
+    }
+    parts.extend(parallel(&siblings, read));
+    parts.sort_by_key(|(index, _, _)| *index);
+
+    // Gather every file of a thread before saving.
+    let mut found: BTreeMap<String, Conversation> = BTreeMap::new();
+    let mut seen_files = Vec::with_capacity(parts.len());
+    for (index, snap, parsed) in parts {
+        match parsed {
+            Ok(Some(part)) => {
+                seen_files.push((index, snap, Some(part.id.clone())));
+                match found.get_mut(&part.id) {
+                    Some(whole) => whole.messages.extend(part.messages),
+                    None => {
+                        found.insert(part.id.clone(), part);
+                    }
                 }
-            },
-            Ok(None) => {}
-            Err(e) => report.fail(&what, e),
+            }
+            Ok(None) => seen_files.push((index, snap, None)),
+            Err(e) => report.fail(&sources[index].path.display().to_string(), e),
         }
     }
 
@@ -188,7 +265,7 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     let missing: HashSet<&String> = titles
         .keys()
         .filter(|id| {
-            if found.contains_key(id.as_str()) {
+            if found.contains_key(id.as_str()) || unchanged.contains(id.as_str()) {
                 return false;
             }
             if is_uuid(id.as_bytes()) {
@@ -267,6 +344,7 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
         println!("Codex threads with no stored messages: {empty}");
     }
 
+    let mut unsaved = HashSet::new();
     for (id, mut conversation) in found {
         let mut ids = HashSet::new();
         conversation.messages.sort_by_key(|m| m.at_ms);
@@ -274,8 +352,31 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
         if let Some(title) = titles.get(&id).filter(|t| !t.is_empty()) {
             conversation.title = title_from(title);
         }
-        report.save(store, &format!("codex thread {id}"), Ok(Some(conversation)));
+        let what = format!("codex thread {id}");
+        if !report.save(store, &what, Ok(Some(conversation))) {
+            unsaved.insert(id);
+        }
     }
+    for id in &unchanged {
+        report.unchanged(store, "codex", id);
+        // A thread renamed in Codex keeps its rollout files as they are.
+        if let Some(title) = titles.get(*id).filter(|t| !t.is_empty()) {
+            store
+                .db
+                .prepare_cached(
+                    "UPDATE conversation SET title=?1
+                     WHERE service='codex' AND account='local' AND native_id=?2 AND title<>?1",
+                )?
+                .execute(params![title_from(title), id])?;
+        }
+    }
+    let tx = store.db.transaction()?;
+    for (index, snap, thread) in seen_files {
+        if thread.as_ref().is_none_or(|id| !unsaved.contains(id)) {
+            Cache::remember(&tx, &sources[index], &snap, thread.as_deref())?;
+        }
+    }
+    tx.commit()?;
     // A missing home means nothing to read, not that the memory was deleted.
     if home.is_dir() {
         memory::sync_local(store, "codex", "local", &codex::memory(&home)?)?;
@@ -302,7 +403,9 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
     let raw_dir = store.root.join(".data/raw/agy-local");
     let live_brain = home.join("brain");
     private_dir(&raw_dir)?;
-    let mut seen = HashSet::new();
+
+    // Every copy of a session, live first, so a backup only adds what the live one lost.
+    let mut sessions: BTreeMap<String, Vec<Source>> = BTreeMap::new();
     for brain in roots {
         if !brain.try_exists()? {
             continue;
@@ -322,35 +425,66 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
             if !path.try_exists()? || path.is_symlink() {
                 continue;
             }
-            let mut damaged = Vec::new();
-            let parsed = fs::read(&path)
-                .map_err(Into::into)
-                .and_then(|raw| {
-                    let name = if path.starts_with(&live_brain) {
-                        format!("{id}.jsonl")
-                    } else {
-                        format!("{id}.{}.jsonl", &sha256_hex(&raw)[..12])
-                    };
-                    keep_raw(&raw_dir, &name, &raw)?;
-                    agy::parse(&id, &raw)
-                })
-                .map(|parsed| {
-                    damaged = parsed.damaged;
-                    parsed.conversation
-                })
-                .map(|chat| {
-                    chat.and_then(|mut c| {
-                        c.messages
-                            .retain(|m| seen.insert((id.clone(), m.id.clone())));
-                        (!c.messages.is_empty()).then_some(c)
+            sessions.entry(id).or_default().push(Cache::source(path));
+        }
+    }
+
+    let cache = Cache::load(&store.db)?;
+    let checked = raw_enabled().then_some(raw_dir.as_path());
+    let mut changed = Vec::with_capacity(sessions.len());
+    for (id, sources) in sessions {
+        if sources.iter().all(|s| cache.unchanged(s, checked)) {
+            report.unchanged(store, "agy", &id);
+        } else {
+            changed.push((id, sources));
+        }
+    }
+
+    let read = |(id, sources): &(String, Vec<Source>)| {
+        sources
+            .iter()
+            .map(|source| {
+                let path = &source.path;
+                let mut name = format!("{id}.jsonl");
+                let parsed = fs::read(path)
+                    .map_err(Into::into)
+                    .and_then(|raw| {
+                        if !path.starts_with(&live_brain) {
+                            name = format!("{id}.{}.jsonl", &sha256_hex(&raw)[..12]);
+                        }
+                        keep_raw(&raw_dir, &name, &raw)?;
+                        agy::parse(id, &raw)
                     })
+                    .map_err(|e: Box<dyn std::error::Error>| e.to_string());
+                (name, parsed)
+            })
+            .collect::<Vec<_>>()
+    };
+    // In batches, so parsed sessions do not pile up in memory.
+    for batch in changed.chunks(64) {
+        for ((id, sources), files) in batch.iter().zip(parallel(batch, read)) {
+            let what = format!("agy conversation {id}");
+            let mut seen = HashSet::new();
+            for (source, (raw, parsed)) in sources.iter().zip(files) {
+                let parsed = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        report.fail(&what, e);
+                        continue;
+                    }
+                };
+                let conversation = parsed.conversation.and_then(|mut c| {
+                    c.messages.retain(|m| seen.insert(m.id.clone()));
+                    (!c.messages.is_empty()).then_some(c)
                 });
-            report.save(store, &format!("agy conversation {id}"), parsed);
-            for line in damaged {
-                report.fail(
-                    &format!("agy conversation {id} (other lines imported)"),
-                    line,
-                );
+                let saved = report.save(store, &what, Ok(conversation));
+                // A damaged file is read again, so its failure keeps being reported.
+                if saved && parsed.damaged.is_empty() {
+                    Cache::remember(&store.db, source, &raw, Some(id))?;
+                }
+                for line in parsed.damaged {
+                    report.fail(&format!("{what} (other lines imported)"), line);
+                }
             }
         }
     }
@@ -421,9 +555,30 @@ fn sync_opencode(store: &mut Store, report: &mut Report) -> Result<()> {
     Ok(())
 }
 
+/// A backup is stale after any write, by this run or by anything since it was taken.
+fn backup_is_stale(store: &Store) -> bool {
+    let stat = |name: &str| fs::metadata(store.root.join(name)).ok();
+    let modified = |m: fs::Metadata| m.modified().ok();
+    let Some(backup) = stat("backups/archive.sqlite").and_then(modified) else {
+        return true;
+    };
+    store.db.total_changes() > 0
+        || stat(".data/archive.sqlite")
+            .and_then(modified)
+            .is_none_or(|at| at >= backup)
+        // Opening the archive creates an empty WAL; only one with frames holds writes.
+        || stat(".data/archive.sqlite-wal")
+            .filter(|m| m.len() > 0)
+            .and_then(modified)
+            .is_some_and(|at| at >= backup)
+}
+
 /// Returns the number of failures.
 pub fn run(store: &mut Store) -> Result<usize> {
     let mut report = Report::default();
+    // One fsync at the end instead of one per conversation. A power loss in between can
+    // only drop the newest commits, which the untouched source files provide again.
+    store.db.execute_batch("PRAGMA synchronous = NORMAL")?;
     if let Err(e) = sync_codex(store, &mut report) {
         report.fail("codex", e);
     }
@@ -433,8 +588,17 @@ pub fn run(store: &mut Store) -> Result<usize> {
     if let Err(e) = sync_opencode(store, &mut report) {
         report.fail("opencode", e);
     }
+    store.db.execute_batch("PRAGMA synchronous = FULL")?;
+    let busy: i64 = store
+        .db
+        .query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err("archive is busy; run sync again".into());
+    }
 
-    store.backup()?;
+    if backup_is_stale(store) {
+        store.backup()?;
+    }
     let c = report.counts;
     println!(
         "New: {}  Changed: {}  Skipped: {}  Failed: {}",

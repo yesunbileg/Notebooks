@@ -7,6 +7,8 @@ async function syncBatch({
   restart = false,
   failures = null,
   limit = 3,
+  // Chats imported at the same time. Requests are still bounded by rateLimit.
+  parallel = 1,
   progress = () => {},
   fileLimit = null,
   rateLimit = null,
@@ -33,9 +35,13 @@ async function syncBatch({
     if (typeof rateLimit === "function") return rateLimit(() => invoke(op, id, item), op);
     return invoke(op, id, item);
   };
-  const withFileSlot = async fn => {
-    if (typeof fileLimit === "function") return fileLimit(fn);
-    return fn();
+  // One file at a time within a batch: two chats can hold the same content, and the
+  // host assembles chunks by content.
+  let lastFile = Promise.resolve();
+  const withFileSlot = fn => {
+    const turn = lastFile.then(() => (typeof fileLimit === "function" ? fileLimit(fn) : fn()));
+    lastFile = turn.catch(() => {});
+    return turn;
   };
   const page = failures ? { batch: limit + 1, deferred: [...failures.keys()] } : {};
   let job = await host({ op: "sync-state", ...page });
@@ -189,21 +195,33 @@ async function syncBatch({
     } else report.empty++;
     await host({ op: "sync-ack", run: job.run, id: cid, empty, ...(data.emptyAnswers ? { volatile: true } : {}) });
   };
-  for (const item of pending.slice(0, limit)) {
-    const cid = typeof item === "string" ? item : item.id;
-    try {
-      await importChat(item, cid);
-      report.done++;
-    } catch (error) {
-      const reason = error?.message || String(error);
-      // An account switch or broken host invalidates the whole batch.
-      const oneChat = error?.code === "HOST_REJECTED" && !HOST_BROKEN.test(error.reason);
-      if (!failures || (!oneChat && (BATCH_FATAL.test(reason) || error?.status === 429))) throw error;
-      failures.set(cid, reason);
+  const queue = pending.slice(0, limit);
+  let next = 0,
+    fatal = null;
+  const worker = async () => {
+    while (!fatal && next < queue.length) {
+      const item = queue[next++];
+      const cid = typeof item === "string" ? item : item.id;
+      try {
+        await importChat(item, cid);
+        report.done++;
+      } catch (error) {
+        const reason = error?.message || String(error);
+        // An account switch or broken host invalidates the whole batch.
+        const oneChat = error?.code === "HOST_REJECTED" && !HOST_BROKEN.test(error.reason);
+        if (!failures || (!oneChat && (BATCH_FATAL.test(reason) || error?.status === 429))) {
+          fatal ??= error;
+          return;
+        }
+        failures.set(cid, reason);
+      }
+      report.attempted++;
+      progress(report);
     }
-    report.attempted++;
-    progress(report);
-  }
+  };
+  // Chats already started finish before a fatal error is reported, so nothing runs on.
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, parallel), queue.length) }, worker));
+  if (fatal) throw fatal;
   if (failures?.size && pending.length <= limit) {
     // Build the chats that did import before reporting the ones that did not.
     await host({ op: "prepare" });
