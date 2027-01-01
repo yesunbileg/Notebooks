@@ -291,19 +291,26 @@ reload();
 
 el("master").onclick = async () => {
   const notebook = notebookSelection();
-  el("master").disabled = true;
-  el("status").textContent = "Master Token";
-  el("report").textContent = "Reading oauth_token and exchanging for Master Token…";
+  const btn = el("master");
+  const out = el("master-status");
+  btn.disabled = true;
+  btn.textContent = "Saving Master Token…";
+  out.style.color = "#e5c07b";
+  out.textContent = "Reading oauth_token cookie and saving to keyring…";
   try {
     const resp = await chrome.runtime.sendMessage({
       type: "capture-master-token",
       selected: notebook ? notebook.key : undefined,
     });
     if (!resp?.ok) throw Error(resp?.error || "Master Token capture failed");
-    el("report").textContent = "Master Token saved to keyring · " + resp.email + " · minted " + resp.minted + " fresh cookies";
+    out.style.color = "#6ee7b7";
+    out.textContent = "Saved Master Token · " + resp.email + " · " + resp.minted + " fresh cookies";
+    btn.textContent = "Master Token saved";
   } catch (err) {
-    el("report").textContent = err?.message || "Master Token capture failed";
+    out.style.color = "#f87171";
+    out.textContent = "Error: " + (err?.message || "Master Token capture failed");
+    btn.textContent = "Save Master Token";
   } finally {
-    el("master").disabled = false;
+    btn.disabled = false;
   }
 };
