@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 const SERVICE: &str = "notebooks-google";
+const MASTER_SERVICE: &str = "notebooks-google-master";
 
 pub fn check_account(account: &str) -> Result<()> {
     if account.len() != 21 || !account.bytes().all(|b| b.is_ascii_digit()) {
@@ -79,6 +80,84 @@ pub fn clear_cookies(account: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn store_master(account: &str, payload_json: &str) -> Result<()> {
+    check_account(account)?;
+    if payload_json.is_empty()
+        || payload_json.len() > 16384
+        || payload_json.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("invalid master token payload".into());
+    }
+    let mut child = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=Notebooks Google Master Token",
+            "service",
+            MASTER_SERVICE,
+            "account",
+            account,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "secret-tool unavailable")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(payload_json.as_bytes())
+            .map_err(|_| "secret-tool write failed")?;
+    }
+    if !child
+        .wait()
+        .map_err(|_| "secret-tool wait failed")?
+        .success()
+    {
+        return Err("secret-tool store failed".into());
+    }
+    Ok(())
+}
+
+pub fn load_master(account: &str) -> Result<(String, String, String)> {
+    check_account(account)?;
+    let out = Command::new("secret-tool")
+        .args(["lookup", "service", MASTER_SERVICE, "account", account])
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| "secret-tool unavailable")?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err("no Google master token in the keyring".into());
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|_| "invalid stored master token")?;
+    let email = v["email"].as_str().ok_or("missing email in master token")?;
+    let token = v["master_token"]
+        .as_str()
+        .ok_or("missing master_token in keyring")?;
+    let android_id = v["android_id"]
+        .as_str()
+        .ok_or("missing android_id in master token")?;
+    Ok((email.to_owned(), token.to_owned(), android_id.to_owned()))
+}
+
+pub fn has_master(account: &str) -> bool {
+    load_master(account).is_ok()
+}
+
+pub fn clear_master(account: &str) -> Result<()> {
+    check_account(account)?;
+    let ok = Command::new("secret-tool")
+        .args(["clear", "service", MASTER_SERVICE, "account", account])
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| "secret-tool unavailable")?
+        .success();
+    if !ok {
+        return Err("secret-tool clear failed".into());
+    }
+    Ok(())
+}
+
 
 #[derive(Default)]
 pub struct Jar {

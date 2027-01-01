@@ -10,6 +10,7 @@ pub mod config;
 pub mod control;
 pub mod files;
 pub mod keepalive;
+pub mod master_auth;
 pub mod memory;
 pub mod menu;
 pub mod model;

@@ -213,6 +213,19 @@ fn run() -> Result<ExitCode> {
                  capture from a separate private window and close it"
             );
         }
+        ["master", account, email] => {
+            use std::io::Read as _;
+            let mut token = String::new();
+            std::io::stdin().read_to_string(&mut token)?;
+            let count = notebooks::master_auth::bootstrap(account, email, &token)?;
+            println!("Master token saved in keyring; minted {count} fresh cookies");
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["master-clear", account] => {
+            notebooks::session::clear_master(account)?;
+            println!("Master token removed from keyring");
+            return Ok(ExitCode::SUCCESS);
+        }
         ["keepalive", "remove"] => {
             keepalive::remove_timer()?;
             println!("Timer removed");

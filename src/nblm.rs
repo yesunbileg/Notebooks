@@ -278,9 +278,24 @@ impl Direct {
     pub fn connect(account: &str) -> Result<Self> {
         let lock = crate::keepalive::try_session_lock(account)?
             .ok_or("this Google session is in use by another notebooks process")?;
-        let mut direct = Self::new(ORIGIN, account, session::load_cookies(account)?);
+        let jar = match session::load_cookies(account) {
+            Ok(j) => j,
+            Err(e) if session::has_master(account) => crate::master_auth::remint(account)
+                .map_err(|me| format!("{e}; master re-mint failed: {me}"))?,
+            Err(e) => return Err(e),
+        };
+        let mut direct = Self::new(ORIGIN, account, jar);
         direct._lock = Some(lock);
-        direct.bootstrap()?;
+        if let Err(e) = direct.bootstrap() {
+            if is_session_error(&e.to_string()) && session::has_master(account) {
+                let fresh = crate::master_auth::remint(account)?;
+                direct.stored = fresh.header();
+                direct.jar = fresh;
+                direct.bootstrap()?;
+            } else {
+                return Err(e);
+            }
+        }
         Ok(direct)
     }
 
