@@ -173,15 +173,20 @@ pub fn parse_notes(raw: &Value) -> Result<Inventory> {
 }
 
 pub fn parse_notebook(raw: &Value, id: &str) -> Result<Notebook> {
-    let unknown = || "unrecognized notebook from NotebookLM";
+    let unknown = |why: &str| format!("unrecognized notebook from NotebookLM ({why})");
     let nb = &raw[0];
     if nb[2] != id {
-        return Err(unknown().into());
+        return Err(unknown(&format!("id mismatch: got {}", nb[2])).into());
     }
     let mut sources = Vec::new();
-    for source in nb[1].as_array().ok_or_else(unknown)? {
+    let list = match &nb[1] {
+        Value::Null => &[][..],
+        Value::Array(items) => items.as_slice(),
+        other => return Err(unknown(&format!("sources not array: {other}")).into()),
+    };
+    for source in list {
         sources.push((
-            source[0][0].as_str().ok_or_else(unknown)?.to_owned(),
+            source[0][0].as_str().ok_or_else(|| unknown("source id missing"))?.to_owned(),
             source[1].as_str().unwrap_or_default().to_owned(),
         ));
     }

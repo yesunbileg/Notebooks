@@ -4,6 +4,7 @@ mod checkpoint;
 mod codex;
 mod files;
 mod memory;
+mod menu;
 mod model;
 mod nblm;
 mod opencode;
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use store::Store;
 
-const USAGE: &str = "usage: notebooks <setup|sync|build|status|verify|plan|summ>
+const USAGE: &str = "usage: notebooks <menu|setup|sync|build|status|verify|plan|summ>
        notebooks session <google-account-id>
        notebooks smoke <google-account-id>
        notebooks probe <google-account-id>
@@ -115,6 +116,7 @@ fn run() -> Result<ExitCode> {
     }
     let root = root()?;
     match command.as_str() {
+        "menu" => menu::run(&root)?,
         "setup" => {
             Store::setup(&root)?;
             println!("Ready: {}", root.display());
