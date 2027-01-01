@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Notebooks",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsxAHjq+9jC6hfPETUibcs6db82MH7qY4z2Vsbb3SzbcxMEpDLROTQ6N4yjxggzDt0hr47CEbFbwXE0Mk0Ii7EDiC9zsKY4en9KuwJR27m8ILGD/2ozfXrD35vY+y2YeEbW4pKiq75eDv8bGLC27YU1EHunazkwv4YIE4zuSYLN/FsISQ4CCorgYQ6zL1L3dOQy9mNNabArNnU3bnw4bgNslEdU6hAsJYhWBXYskczeBZxWplGQA8m4FyT2KrhDEIc+maegKI79RK25NkSEL4YzaVbpCRNyOPjq6wUdIJmbM4HVx8DU2bd6aSSvYjfnYTnR1ViLKLsQ+o/BM+izcCmQIDAQAB",
   "permissions": [
     "scripting",
@@ -17,7 +17,8 @@
     "https://notebook.google.com/*",
     "https://chatgpt.com/*",
     "https://aistudio.google.com/*",
-    "https://alkalimakersuite-pa.clients6.google.com/*"
+    "https://alkalimakersuite-pa.clients6.google.com/*",
+    "https://accounts.google.com/*"
   ],
   "background": {
     "service_worker": "background.js"

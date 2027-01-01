@@ -27,6 +27,21 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
         Config::update(|c| c.parallel = Some(n as u8))?;
         return Ok(json!({"ok":true}));
     }
+    if v["version"] == 1 && v["op"] == "google-master-store" {
+        let account = field(v, "account")?;
+        let email = field(v, "email")?;
+        let oauth_token = field(v, "oauth_token")?;
+        let minted = crate::master_auth::bootstrap(account, email, oauth_token)?;
+        crate::keepalive::forget(account);
+        let _ = Config::update(|c| {
+            let entry = c.accounts.entry(account.to_owned()).or_default();
+            if entry.label.is_empty() && !email.trim().is_empty() {
+                entry.label = email.trim().to_owned();
+            }
+            c.default_account.get_or_insert_with(|| account.to_owned());
+        });
+        return Ok(json!({"ok":true,"account":account,"minted":minted}));
+    }
     if v["version"] == 1 && v["op"] == "google-session-store" {
         let account = field(v, "account")?;
         crate::session::store_cookies(account, field(v, "cookies")?)?;

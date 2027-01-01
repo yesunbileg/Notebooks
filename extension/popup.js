@@ -287,3 +287,23 @@ async function reload() {
 }
 el("refresh").onclick = reload;
 reload();
+
+
+el("master").onclick = async () => {
+  const notebook = notebookSelection();
+  el("master").disabled = true;
+  el("status").textContent = "Master Token";
+  el("report").textContent = "Reading oauth_token and exchanging for Master Token…";
+  try {
+    const resp = await chrome.runtime.sendMessage({
+      type: "capture-master-token",
+      selected: notebook ? notebook.key : undefined,
+    });
+    if (!resp?.ok) throw Error(resp?.error || "Master Token capture failed");
+    el("report").textContent = "Master Token saved to keyring · " + resp.email + " · minted " + resp.minted + " fresh cookies";
+  } catch (err) {
+    el("report").textContent = err?.message || "Master Token capture failed";
+  } finally {
+    el("master").disabled = false;
+  }
+};

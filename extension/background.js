@@ -481,6 +481,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       });
       return;
     }
+    if (msg.type === "capture-master-token") {
+      try {
+        if (!chrome.cookies?.getAll) throw Error("Reload extension to enable cookies permission");
+        const disc = await refreshNotebookLmDiscovery();
+        const acct = disc.accounts.find(a => a.key === msg.selected) || disc.accounts[0];
+        if (!acct) throw Error("Select a signed-in NotebookLM tab first");
+        const idInfo = await invokeNotebookLmIdentity(acct.tabId);
+        const account = idInfo?.account || idInfo?.gaiaId || "";
+        const email = idInfo?.email || acct.email || "";
+        if (!account || !email) throw Error("Could not read Google account or email from tab");
+        const all = await chrome.cookies.getAll({ domain: "google.com", name: "oauth_token" });
+        const tok = all.find(c => c.value)?.value;
+        if (!tok) throw Error("oauth_token not found — open accounts.google.com/EmbeddedSetup, sign in, click I agree, then try again");
+        const res = await sendNative({
+          version: 1,
+          op: "google-master-store",
+          account,
+          email,
+          oauth_token: tok,
+        });
+        sendResponse({ ok: true, account, email, minted: res?.minted || 0 });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Master token capture failed" });
+      }
+      return;
+    }
     if (msg.type === "capture-session") {
       try {
         if (!chrome.cookies?.getAll) throw Error("Reload extension to enable cookies permission");
