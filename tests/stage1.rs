@@ -90,8 +90,8 @@ fn codex_is_idempotent_incremental_and_untouched() {
             .1
             .contains("New: 0  Changed: 0  Skipped: 2")
     );
-    assert_eq!(sandbox.run("build").1, "Built: 1\n");
-    assert_eq!(sandbox.run("build").1, "Built: 0\n");
+    assert!(sandbox.run("build").1.starts_with("Built: 1\n"));
+    assert!(sandbox.run("build").1.starts_with("Built: 0\n"));
     assert_eq!(fs::read(&source).unwrap(), original);
 
     append(&source, "{\"torn\":\n");
@@ -103,7 +103,7 @@ fn codex_is_idempotent_incremental_and_untouched() {
             .1
             .contains("New: 1  Changed: 0  Skipped: 2")
     );
-    assert_eq!(sandbox.run("build").1, "Built: 1\n");
+    assert!(sandbox.run("build").1.starts_with("Built: 1\n"));
     let docs = sandbox.outbox();
     let second = docs.iter().find(|d| d.contains("(Part 2)")).unwrap();
     assert!(second.contains("[2026-12-27-16-59] USER\nsecond question"));
@@ -186,7 +186,7 @@ fn agy_and_compressed_codex_split_over_files() {
             .1
             .contains("New: 0  Changed: 0  Skipped: 4")
     );
-    assert_eq!(sandbox.run("build").1, "Built: 2\n");
+    assert!(sandbox.run("build").1.starts_with("Built: 2\n"));
     let docs = sandbox.outbox().concat();
     assert!(docs.contains("USER\nhello agy\n") && !docs.contains("noise"));
 }
@@ -248,7 +248,7 @@ fn long_unicode_message_is_lossless_and_bounded() {
     append(&path, &message("user", "done"));
     assert!(sandbox.run("setup").0);
     assert!(sandbox.run("sync").0);
-    assert_eq!(sandbox.run("build").1, "Built: 5\n");
+    assert!(sandbox.run("build").1.starts_with("Built: 5\n"));
     let mut docs = sandbox.outbox();
     docs.sort_by_key(|d| d.lines().nth(1).unwrap().to_owned());
     assert!(docs.iter().all(|d| d.encode_utf16().count() <= 490_000));
@@ -259,7 +259,7 @@ fn long_unicode_message_is_lossless_and_bounded() {
             .collect::<String>(),
         body
     );
-    assert_eq!(sandbox.run("build").1, "Built: 0\n");
+    assert!(sandbox.run("build").1.starts_with("Built: 0\n"));
     assert!(sandbox.run("status").1.contains("Pending: 0"));
 }
 

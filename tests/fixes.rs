@@ -536,10 +536,8 @@ fn an_unchanged_opencode_session_is_not_parsed_again() {
         .unwrap();
     let (ok, out) = s.run("sync");
     assert!(ok && out.contains("Skipped: 1  Failed: 0"), "{out}");
-    db.execute_batch(
-        r#"UPDATE part SET data='{"type":"text","text":"edited"}', time_updated=2"#,
-    )
-    .unwrap();
+    db.execute_batch(r#"UPDATE part SET data='{"type":"text","text":"edited"}', time_updated=2"#)
+        .unwrap();
     let (ok, out) = s.run("sync");
     assert!(ok && out.contains("Changed: 1"), "{out}");
 }

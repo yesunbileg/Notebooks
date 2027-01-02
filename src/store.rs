@@ -1,6 +1,7 @@
 //! The archive: one writer, append-only message revisions.
 
 use crate::model::{Conversation, Result, sha256_hex};
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -59,6 +60,8 @@ pub struct Store {
 
 /// How long a command waits for another writer before giving up.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A publication may have to sit out a whole first-time sync before it can continue.
+const RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
 
 pub fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
@@ -357,7 +360,7 @@ impl Store {
 
     /// The writer lock for one short step of a run that released it.
     pub fn writer(&self) -> Result<File> {
-        Self::acquire_lock_wait(&self.root.join(".data/lock"), LOCK_WAIT)
+        Self::acquire_lock_wait(&self.root.join(".data/lock"), RECLAIM_WAIT)
     }
 
     /// Lets imports run while this process waits on the network. Every write it still
@@ -369,11 +372,7 @@ impl Store {
     /// Takes the writer lock back, waiting out whatever import or sync is running.
     pub fn reclaim_writer(&mut self) -> Result<()> {
         if self.lock.is_none() {
-            let wait = std::time::Duration::from_secs(900);
-            self.lock = Some(Self::acquire_lock_wait(
-                &self.root.join(".data/lock"),
-                wait,
-            )?);
+            self.lock = Some(self.writer()?);
         }
         Ok(())
     }
@@ -387,7 +386,13 @@ impl Store {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        self.db.backup(rusqlite::DatabaseName::Main, &temp, None)?;
+        // All pages in one step: a copy made in steps starts over whenever a writer that
+        // shares the archive with this process commits in between.
+        let mut target = Connection::open(&temp)?;
+        if Backup::new(&self.db, &mut target)?.step(-1)? != StepResult::Done {
+            return Err("the backup could not finish".into());
+        }
+        target.close().map_err(|(_, e)| e)?;
         fs::File::open(&temp)?.sync_all()?;
         fs::rename(temp, dir.join("archive.sqlite"))?;
         fs::File::open(&dir)?.sync_all()?;

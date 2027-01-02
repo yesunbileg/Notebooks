@@ -1,6 +1,6 @@
 # Builds the checkout this file is in: `cd packaging/arch && makepkg -si`
 pkgname=notebooks
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="Local AI chat archive with NotebookLM publishing (CLI and desktop app)"
 arch=('x86_64')

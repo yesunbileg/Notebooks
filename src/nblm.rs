@@ -484,6 +484,8 @@ impl Direct {
                 let error = match event {
                     Ok(event) => on_event(index, event).err().map(|e| e.to_string()),
                     Err(e) if self.origin == ORIGIN && is_auth_rejection(&e) => {
+                        // The session needs renewing: leave the rest to `self`.
+                        stop.store(true, Ordering::Relaxed);
                         refused.push(index);
                         None
                     }

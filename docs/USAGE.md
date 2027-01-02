@@ -57,6 +57,7 @@ separate private window and close it before enabling the timer.
 ## Sync and publish settings
 
 - `sync` reads only Codex and Agy files that changed since the last run. `NOTEBOOKS_FULL_SYNC=1` reads everything again.
+- `NOTEBOOKS_PARALLEL=<n>` sets how many notes are written at once (default 8, 1–16). A 429 pauses all of them.
 - `NOTEBOOKS_RECENT_NOTES=<n>` sets how many of the newest chats are always notes (default 100); `all` never packs a backlog.
 - NotebookLM requests are retried after HTTP 429, and reads and updates also after 5xx or a lost connection.
 

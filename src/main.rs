@@ -2,6 +2,7 @@ use notebooks::config::{self, Config, Plan};
 use notebooks::model::Result;
 use notebooks::nblm::{self, Remote};
 use notebooks::store::Store;
+use notebooks::time::step;
 use notebooks::{
     browser, build, clean, control, keepalive, menu, probe, publish, session, summ, sync, verify,
     web,
@@ -76,7 +77,7 @@ fn remote_command(command: &str, account: &str, rest: &[String]) -> Result<ExitC
                 rest.first().map(String::as_str),
                 limits()?,
             )?;
-            notebooks::time::step("backup", || store.backup())?;
+            step("backup", || store.backup())?;
             if r.pending > 0 {
                 println!(
                     "Text sources still processing in NotebookLM: {} (checked again on the next publish)",
@@ -294,7 +295,11 @@ fn local_command(command: &str) -> Result<ExitCode> {
                 r.linked, r.bytes, r.partials
             );
         }
-        "build" => println!("Built: {}", build::run(&mut Store::open(&root)?)?),
+        "build" => {
+            let mut store = Store::open(&root)?;
+            let built = step("build", || build::run(&mut store))?;
+            println!("Built: {built}");
+        }
         "plan" => {
             let store = Store::open(&root)?;
             let account = control::overview(&root)
@@ -315,7 +320,8 @@ fn local_command(command: &str) -> Result<ExitCode> {
             );
         }
         "verify" => {
-            if verify::run(&Store::open(&root)?)? > 0 {
+            let store = Store::open(&root)?;
+            if step("verify", || verify::run(&store))? > 0 {
                 return Ok(ExitCode::FAILURE);
             }
         }
