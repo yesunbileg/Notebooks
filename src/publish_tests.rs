@@ -1,7 +1,7 @@
 //! Publication against an in-memory NotebookLM with limits, soft deletion and failures.
 use super::*;
 use crate::model::{Conversation, Message, Role};
-use crate::nblm::{Note, Notebook};
+use crate::nblm::{Note, NoteWrite, Notebook, SourceState, WriteEvent};
 use crate::probe;
 
 const ACCOUNT: &str = "123456789012345678901";
@@ -28,6 +28,13 @@ struct Fake {
     offline: bool,
     corrupt_sources: bool,
     mutations: usize,
+    /// Sources are reported as still being ingested.
+    ingesting: bool,
+    /// Notes are all created before any is filled, and the connection drops then.
+    crash_after_creating: bool,
+    /// Checks at every note creation that an import could write to this archive.
+    import_root: Option<std::path::PathBuf>,
+    source_reads: usize,
 }
 
 impl Fake {
@@ -110,7 +117,40 @@ impl Remote for Fake {
         }
         Ok(out)
     }
+    fn write_notes(
+        &mut self,
+        nb: &str,
+        writes: &[NoteWrite],
+        on_event: &mut dyn FnMut(usize, WriteEvent) -> Result<()>,
+    ) -> Result<()> {
+        let mut ids = Vec::new();
+        for (i, write) in writes.iter().enumerate() {
+            let id = match &write.id {
+                Some(id) => id.clone(),
+                None => {
+                    let id = self.create_note(nb)?;
+                    // A crash also loses the ids: nothing is recorded.
+                    if !self.crash_after_creating {
+                        on_event(i, WriteEvent::Created(id.clone()))?;
+                    }
+                    id
+                }
+            };
+            ids.push(id);
+        }
+        if std::mem::take(&mut self.crash_after_creating) {
+            return Err("connection dropped".into());
+        }
+        for (i, (write, id)) in writes.iter().zip(ids).enumerate() {
+            self.update_note(nb, &id, &write.title, &write.content)?;
+            on_event(i, WriteEvent::Saved)?;
+        }
+        Ok(())
+    }
     fn create_note(&mut self, nb: &str) -> Result<String> {
+        if let Some(root) = &self.import_root {
+            Store::open(root)?;
+        }
         self.sending()?;
         let id = self.id("n");
         let (limit, tombstones) = (self.note_limit, self.tombstones_count);
@@ -145,6 +185,7 @@ impl Remote for Fake {
         self.done()
     }
     fn notebook(&mut self, nb: &str) -> Result<Notebook> {
+        let ingesting = self.ingesting;
         let book = self.book(nb)?;
         Ok(Notebook {
             title: book.title.clone(),
@@ -153,7 +194,18 @@ impl Remote for Fake {
                 .iter()
                 .map(|s| (s.0.clone(), s.1.clone()))
                 .collect(),
-            states: Default::default(),
+            states: book
+                .sources
+                .iter()
+                .map(|s| {
+                    let state = if ingesting {
+                        SourceState::Processing
+                    } else {
+                        SourceState::Ready
+                    };
+                    (s.0.clone(), state)
+                })
+                .collect(),
         })
     }
     fn add_text(&mut self, nb: &str, title: &str, body: &str) -> Result<String> {
@@ -174,6 +226,7 @@ impl Remote for Fake {
         Ok(id)
     }
     fn source_text(&mut self, nb: &str, source: &str) -> Result<String> {
+        self.source_reads += 1;
         let found = self.book(nb)?.sources.iter().find(|s| s.0 == source);
         Ok(found.ok_or("no source")?.2.clone())
     }
@@ -799,4 +852,69 @@ fn crash_during_backlog_packing_resumes() {
     let mut engine = packing(2);
     engine.notes = 3;
     crash_sweep("crash-backlog", engine, 10);
+}
+
+#[test]
+fn an_ingesting_source_is_kept_unread_and_its_chats_wait_for_it() {
+    let (_box, mut store) = Sandbox::new("ingesting");
+    let mut fake = Fake::new(50, 10);
+    five_chats(&mut store);
+    fake.ingesting = true;
+    let first = publish(&mut store, &mut fake, packing(1)).unwrap();
+    assert!(first.pending > 0 && first.sources == 0 && first.conflicts.is_empty());
+    assert_eq!(
+        fake.source_reads, 0,
+        "nothing is downloaded before it is ready"
+    );
+    let sources = fake.books["nb"].sources.len();
+    assert_eq!(fake.books["nb"].notes.len(), 1, "held chats are not notes");
+
+    fake.ingesting = false;
+    let second = publish(&mut store, &mut fake, packing(1)).unwrap();
+    assert_eq!((second.pending, second.sources), (0, sources));
+    assert_eq!(fake.books["nb"].sources.len(), sources, "no second copy");
+    assert_eq!(fake.source_reads, sources);
+}
+
+#[test]
+fn creations_in_flight_during_a_crash_are_reused_not_repeated() {
+    let (_box, mut store) = Sandbox::new("inflight");
+    let mut fake = Fake::new(20, 5);
+    for (i, id) in ["a", "b", "c", "d"].iter().enumerate() {
+        chat(&mut store, id, &[id], 1_000 * (i as i64 + 1));
+    }
+    let mut engine = limits(20, 5);
+    engine.batch = 4;
+    fake.crash_after_creating = true;
+    assert!(publish(&mut store, &mut fake, engine).is_err());
+    assert_eq!(fake.books["nb"].notes.len(), 4);
+    publish(&mut store, &mut fake, engine).unwrap();
+    assert_eq!(fake.books["nb"].notes.len(), 4, "empty notes are claimed");
+    assert!(fake.contents("nb").iter().all(|c| !c.is_empty()));
+}
+
+#[test]
+fn a_skipped_chat_is_published_again_when_its_note_is_removed() {
+    let (_box, mut store) = Sandbox::new("stamp");
+    let mut fake = Fake::new(10, 5);
+    chat(&mut store, "a", &["hello"], 1_000);
+    publish(&mut store, &mut fake, limits(10, 5)).unwrap();
+    fake.books.get_mut("nb").unwrap().notes[0].1 = None;
+    let again = publish(&mut store, &mut fake, limits(10, 5)).unwrap();
+    assert_eq!(again.created, 1);
+    assert_eq!(fake.contents("nb").len(), 1);
+}
+
+#[test]
+fn imports_are_not_locked_out_while_publishing() {
+    let (sandbox, mut store) = Sandbox::new("shared");
+    let mut fake = Fake::new(10, 5);
+    chat(&mut store, "a", &["hello"], 1_000);
+    fake.import_root = Some(sandbox.0.clone());
+    assert_eq!(
+        publish(&mut store, &mut fake, limits(10, 5))
+            .unwrap()
+            .created,
+        1
+    );
 }

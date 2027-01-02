@@ -1054,6 +1054,75 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_written_on_parallel_connections() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let busy = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let seen = Arc::clone(&busy);
+        // Detached: it serves until the test process ends.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let (mut head, mut line, mut length) = (String::new(), String::new(), 0);
+                    while line != "\r\n" {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap();
+                        }
+                        head.push_str(&line);
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    let now = seen.0.fetch_add(1, Ordering::SeqCst) + 1;
+                    seen.1.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    seen.0.fetch_sub(1, Ordering::SeqCst);
+                    let body = if head.contains("rpcids=CYK0Xb") {
+                        frame("CYK0Xb", &json!([["note"]]))
+                    } else {
+                        frame("cYAfTb", &json!([]))
+                    };
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let mut direct = Direct::new(&origin, ACCOUNT, Jar::parse("SID=secret"));
+        direct.width = 4;
+        direct.tokens = Some(Tokens {
+            at: "a".into(),
+            build: "b".into(),
+            session: "s".into(),
+        });
+        let writes: Vec<NoteWrite> = (0..12)
+            .map(|i| NoteWrite {
+                id: None,
+                title: i.to_string(),
+                content: "c".into(),
+            })
+            .collect();
+        let (mut created, mut saved) = (0, 0);
+        direct
+            .write_notes("nb", &writes, &mut |_, event| {
+                match event {
+                    WriteEvent::Created(_) => created += 1,
+                    WriteEvent::Saved => saved += 1,
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((created, saved), (12, 12));
+        assert!(busy.1.load(Ordering::SeqCst) > 1, "requests overlapped");
+    }
+
+    #[test]
     fn retries_reads_after_server_errors_and_creates_only_after_429() {
         let created = || Some((200, frame("CYK0Xb", &json!([["note-1"]]))));
         let busy = |status| Some((status, String::new()));
