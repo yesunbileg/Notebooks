@@ -14,7 +14,7 @@ Files:
 [2026-12-27-17-00] USER
 Build it
 
-[2026-12-27-17-00] AI (Model: fixture-model, Effort: )
+[2026-12-27-17-00] AI (Model: fixture-model)
 Done
 
 ========================================
