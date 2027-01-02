@@ -58,7 +58,10 @@ fn folder(ui: &mut egui::Ui, view: &mut View<'_>) {
         if ui.button("Copy path").clicked() {
             view.actions.push(Action::Copy(root.clone()));
         }
-        muted(ui, "Enter эсвэл Save = хэрэглэх. /mnt гэх мэт бүх зам болно.");
+        muted(
+            ui,
+            "Enter эсвэл Save = хэрэглэх. /mnt гэх мэт бүх зам болно.",
+        );
     });
 }
 

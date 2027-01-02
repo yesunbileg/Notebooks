@@ -153,6 +153,7 @@ impl Remote for Fake {
                 .iter()
                 .map(|s| (s.0.clone(), s.1.clone()))
                 .collect(),
+            states: Default::default(),
         })
     }
     fn add_text(&mut self, nb: &str, title: &str, body: &str) -> Result<String> {

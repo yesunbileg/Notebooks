@@ -3,22 +3,32 @@
 //! note slots are full; a full notebook rolls over into "Summ of …".
 //!
 //! Every remote change is journaled first and counted only after it is read back. A note
-//! is deleted only after its whole content was verified inside a text source.
+//! is deleted only after its whole content was verified inside a text source. Notes are
+//! written several at a time, and imports may run while a publication waits on the network.
 
 use crate::{
     build::{self, Select},
     model::{Result, sha256_hex},
-    nblm::{Inventory, Remote},
+    nblm::{Inventory, NoteWrite, Remote, SourceState, WriteEvent},
     store::Store,
     summ, text,
+    time::step,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STATUS_FILE: &str = ".data/notebook-status.json";
 const MEMORY: &str = "memory";
+/// How long one run waits for NotebookLM to ingest text sources.
+const INGEST_WAIT: Duration = Duration::from_secs(300);
+/// A cache: which chats are already published as they are in the archive.
+const STAMPS: &str = "CREATE TABLE IF NOT EXISTS nb_stamp(
+    notebook TEXT NOT NULL, key TEXT NOT NULL, stamp TEXT NOT NULL, rows INTEGER NOT NULL,
+    PRIMARY KEY(notebook,key)
+) WITHOUT ROWID";
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Limits {
@@ -56,6 +66,8 @@ pub struct Report {
     pub deleted: usize,
     pub sources: usize,
     pub rollovers: usize,
+    /// Text sources NotebookLM is still ingesting; the next run checks them again.
+    pub pending: usize,
     /// Notes left untouched because they no longer match what was published.
     pub conflicts: Vec<String>,
 }
@@ -109,17 +121,45 @@ pub fn same_source(sent: &str, read: &str) -> bool {
             || without_markers(sent, true) == without_markers(read, true))
 }
 
-/// Reads a source back, allowing the server a moment to process it.
-pub(crate) fn source_matches(
+/// Waits while NotebookLM is still ingesting any of `ids`, asking for the states only:
+/// no source text is downloaded until the server says it is ready.
+fn await_sources(
+    remote: &mut impl Remote,
+    notebook: &str,
+    ids: &[String],
+) -> Result<HashMap<String, SourceState>> {
+    let start = Instant::now();
+    let mut wait = Duration::from_millis(500);
+    let mut polls = 0;
+    loop {
+        let states = remote.notebook(notebook)?.states;
+        polls += 1;
+        let busy = ids
+            .iter()
+            .any(|id| states.get(id) == Some(&SourceState::Processing));
+        if !busy || start.elapsed() >= INGEST_WAIT || (cfg!(test) && polls >= 3) {
+            return Ok(states);
+        }
+        if !cfg!(test) {
+            std::thread::sleep(wait);
+        }
+        wait = (wait * 2).min(Duration::from_secs(5));
+    }
+}
+
+/// Compares the whole text. A source without a reported state may still be processing,
+/// so it gets more attempts than one the server calls ready.
+fn read_back(
     remote: &mut impl Remote,
     notebook: &str,
     source: &str,
     body: &str,
+    ready: bool,
 ) -> Result<bool> {
     let mut last = Ok(false);
-    for attempt in 0..5 {
+    for attempt in 0..if ready { 2 } else { 5 } {
         if attempt > 0 && !cfg!(test) {
-            std::thread::sleep(std::time::Duration::from_secs(attempt * 2));
+            std::thread::sleep(Duration::from_secs(attempt * 2));
         }
         last = remote
             .source_text(notebook, source)
@@ -131,28 +171,93 @@ pub(crate) fn source_matches(
     last
 }
 
-/// Adds a text source once: an earlier copy with the same title is verified and reused.
-/// A copy that does not read back exactly is removed again and `None` is returned.
-fn ensure_source(
+#[derive(Debug, Clone, PartialEq)]
+enum Delivery {
+    Verified(String),
+    /// Failed to ingest or did not read back; it was removed again.
+    Rejected,
+    /// Still being ingested; kept, and checked again later.
+    Pending,
+}
+
+fn check_source(
     remote: &mut impl Remote,
     notebook: &str,
-    title: &str,
+    id: &str,
     body: &str,
-) -> Result<Option<String>> {
+    state: Option<SourceState>,
+) -> Result<Delivery> {
+    let whole = match state {
+        Some(SourceState::Processing) => return Ok(Delivery::Pending),
+        Some(SourceState::Failed) => false,
+        state => read_back(remote, notebook, id, body, state.is_some())?,
+    };
+    if whole {
+        return Ok(Delivery::Verified(id.to_owned()));
+    }
+    remote.delete_source(notebook, id)?;
+    Ok(Delivery::Rejected)
+}
+
+pub(crate) fn source_matches(
+    remote: &mut impl Remote,
+    notebook: &str,
+    source: &str,
+    body: &str,
+) -> Result<bool> {
+    let states = await_sources(remote, notebook, &[source.to_owned()])?;
+    match states.get(source) {
+        Some(SourceState::Processing | SourceState::Failed) => Ok(false),
+        state => read_back(remote, notebook, source, body, state.is_some()),
+    }
+}
+
+/// Adds text sources `(title, body)` once each: all missing ones are sent first, then
+/// all are awaited and verified. An earlier copy with the same title is reused; the
+/// title carries our content hash, so a broken copy is our own incomplete upload.
+fn deliver(
+    remote: &mut impl Remote,
+    notebook: &str,
+    texts: &[(&str, &str)],
+) -> Result<Vec<Delivery>> {
+    let mut out = vec![Delivery::Rejected; texts.len()];
     let existing = remote.notebook(notebook)?.sources;
-    for (id, _) in existing.iter().filter(|(_, t)| t == title) {
-        if source_matches(remote, notebook, id, body)? {
-            return Ok(Some(id.clone()));
+    let copies: Vec<(usize, String)> = texts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (title, _))| {
+            let same = existing.iter().filter(move |(_, t)| t == title);
+            same.map(move |(id, _)| (i, id.clone()))
+        })
+        .collect();
+    if !copies.is_empty() {
+        let ids: Vec<String> = copies.iter().map(|c| c.1.clone()).collect();
+        let states = await_sources(remote, notebook, &ids)?;
+        for (i, id) in copies {
+            if out[i] == Delivery::Rejected {
+                out[i] = check_source(remote, notebook, &id, texts[i].1, states.get(&id).copied())?;
+            }
         }
-        // The title carries our content hash, so this is our own incomplete upload.
-        remote.delete_source(notebook, id)?;
     }
-    let id = remote.add_text(notebook, title, body)?;
-    if !source_matches(remote, notebook, &id, body)? {
-        remote.delete_source(notebook, &id)?;
-        return Ok(None);
+    let missing: Vec<usize> = (0..texts.len())
+        .filter(|&i| out[i] == Delivery::Rejected)
+        .collect();
+    if missing.is_empty() {
+        return Ok(out);
     }
-    Ok(Some(id))
+    let batch: Vec<(&str, &str)> = missing.iter().map(|&i| texts[i]).collect();
+    let mut added: Vec<(usize, String)> = Vec::with_capacity(batch.len());
+    remote.add_texts(notebook, &batch, &mut |i, id| {
+        added.push((missing[i], id));
+        Ok(())
+    })?;
+    added.sort_unstable();
+    let ids: Vec<String> = added.iter().map(|a| a.1.clone()).collect();
+    let states = await_sources(remote, notebook, &ids)?;
+    for (i, id) in added {
+        out[i] = check_source(remote, notebook, &id, texts[i].1, states.get(&id).copied())?;
+    }
+    Ok(out)
 }
 
 fn differs(title: &str) -> String {
@@ -189,6 +294,12 @@ struct Row {
     pending: Option<String>,
 }
 
+/// A journaled note write that has not been sent yet.
+struct Queued {
+    row: i64,
+    write: NoteWrite,
+}
+
 struct Publisher<'a, R: Remote> {
     store: &'a mut Store,
     remote: &'a mut R,
@@ -197,8 +308,13 @@ struct Publisher<'a, R: Remote> {
     notebook: String,
     live: HashMap<String, String>,
     deleted: HashSet<String>,
+    queue: Vec<Queued>,
+    /// Notes in `queue` that will take a new slot.
+    creating: usize,
     /// Rows written in this run and not read back yet.
     unverified: Vec<i64>,
+    /// `(key, stamp)` of chats to remember once their writes are verified.
+    stamps: Vec<(String, String)>,
     report: Report,
 }
 
@@ -266,32 +382,98 @@ impl<R: Remote> Publisher<'_, R> {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let empty = content_sha("");
-        for (row, snapshot, pending) in creating {
-            let before: HashSet<String> = serde_json::from_str(&snapshot)?;
-            let orphan = self.live.iter().find(|(id, sha)| {
-                !before.contains(*id)
-                    && !tracked.contains(*id)
-                    && (**sha == pending || **sha == empty)
-            });
-            match orphan {
-                Some((id, _)) => {
+        let creating = creating
+            .into_iter()
+            .map(|(row, snapshot, pending)| {
+                let before: HashSet<String> = serde_json::from_str(&snapshot)?;
+                Ok((row, before, pending))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut settled = HashSet::new();
+        // Several creations may have been in flight: notes that already hold a row's
+        // content are claimed before any empty one is handed out.
+        for wanted in [None, Some(&empty)] {
+            for (row, before, pending) in &creating {
+                if settled.contains(row) {
+                    continue;
+                }
+                let wanted = wanted.unwrap_or(pending);
+                let orphan = self.live.iter().find(|(id, sha)| {
+                    !before.contains(*id) && !tracked.contains(*id) && *sha == wanted
+                });
+                if let Some((id, _)) = orphan {
                     self.store.db.execute(
                         "UPDATE nb_note SET remote_id=? WHERE id=?",
                         params![id, row],
                     )?;
                     tracked.insert(id.clone());
+                    settled.insert(*row);
                 }
-                None => self.forget(row)?,
+            }
+        }
+        for (row, ..) in &creating {
+            if !settled.contains(row) {
+                self.forget(*row)?;
             }
         }
         Ok(())
     }
 
-    /// Reads back every unverified write. This is the sync checkpoint.
-    fn flush(&mut self) -> Result<()> {
-        if self.unverified.is_empty() {
+    /// Sends the queued writes, several at a time.
+    fn send(&mut self) -> Result<()> {
+        if self.queue.is_empty() {
             return Ok(());
         }
+        let (rows, writes): (Vec<i64>, Vec<NoteWrite>) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .map(|q| (q.row, q.write))
+            .unzip();
+        self.creating = 0;
+        let Self {
+            store,
+            remote,
+            notebook,
+            live,
+            unverified,
+            report,
+            ..
+        } = self;
+        remote.write_notes(notebook, &writes, &mut |index, event| {
+            match event {
+                WriteEvent::Created(id) => {
+                    store.db.execute(
+                        "UPDATE nb_note SET remote_id=? WHERE id=?",
+                        params![id, rows[index]],
+                    )?;
+                    live.insert(id, content_sha(""));
+                    report.created += 1;
+                }
+                WriteEvent::Saved => unverified.push(rows[index]),
+            }
+            Ok(())
+        })
+    }
+
+    /// Sends and reads back every write. This is the sync checkpoint.
+    fn flush(&mut self) -> Result<()> {
+        self.send()?;
+        if !self.unverified.is_empty() {
+            self.verify_writes()?;
+        }
+        // Only now is it true that these chats are published as they were read.
+        let tx = self.store.db.transaction()?;
+        for (key, stamp) in self.stamps.drain(..) {
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO nb_stamp
+                 SELECT ?1,?2,?3,count(*) FROM nb_note WHERE notebook=?1 AND key=?2",
+            )?
+            .execute(params![self.notebook, key, stamp])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn verify_writes(&mut self) -> Result<()> {
         self.refresh()?;
         for row in std::mem::take(&mut self.unverified) {
             let found: Option<(String, String, String)> = self
@@ -331,7 +513,7 @@ impl<R: Remote> Publisher<'_, R> {
             self.forget(r.id)?;
             row = None;
         }
-        let (row, remote) = match row {
+        let (row, id) = match row {
             Some(Row {
                 id,
                 remote: Some(remote),
@@ -364,10 +546,10 @@ impl<R: Remote> Publisher<'_, R> {
                     params![sha, title, items, now_ms(), id],
                 )?;
                 self.report.updated += 1;
-                (id, remote)
+                (id, Some(remote))
             }
             _ => {
-                if self.live.len() >= self.limits.notes {
+                if self.live.len() + self.creating >= self.limits.notes {
                     return Ok(false);
                 }
                 let snapshot = serde_json::to_string(&self.live.keys().collect::<Vec<_>>())?;
@@ -375,21 +557,19 @@ impl<R: Remote> Publisher<'_, R> {
                     "INSERT OR REPLACE INTO nb_note(notebook,key,part,title,pending_sha,snapshot,items,updated_ms) VALUES(?,?,?,?,?,?,?,?)",
                     params![self.notebook, key, part, title, sha, snapshot, items, now_ms()],
                 )?;
-                let id = self.store.db.last_insert_rowid();
-                let remote = self.remote.create_note(&self.notebook)?;
-                self.store.db.execute(
-                    "UPDATE nb_note SET remote_id=? WHERE id=?",
-                    params![remote, id],
-                )?;
-                self.live.insert(remote.clone(), content_sha(""));
-                self.report.created += 1;
-                (id, remote)
+                self.creating += 1;
+                (self.store.db.last_insert_rowid(), None)
             }
         };
-        self.remote
-            .update_note(&self.notebook, &remote, title, body)?;
-        self.unverified.push(row);
-        if self.unverified.len() >= self.limits.batch {
+        self.queue.push(Queued {
+            row,
+            write: NoteWrite {
+                id,
+                title: title.to_owned(),
+                content: body.to_owned(),
+            },
+        });
+        if self.queue.len() >= self.limits.batch {
             self.flush()?;
         }
         Ok(true)
@@ -444,6 +624,13 @@ impl<R: Remote> Publisher<'_, R> {
                 |r| r.get(0),
             )
             .optional()?;
+        if self.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nb_source WHERE notebook=? AND state<>'done' AND members NOT LIKE '[[%')",
+            [&self.notebook],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("a merged text source is still processing in NotebookLM; run publish again later".into());
+        }
         if !crate::probe::allows_compaction(verdict.as_deref()) {
             return Err(format!(
                 "note slots are full and freeing them is not proven for this account (probe: {}); nothing was deleted. Run `notebooks probe {}`",
@@ -458,7 +645,12 @@ impl<R: Remote> Publisher<'_, R> {
         let before = self.live.len();
         self.compact(current, inventory)?;
         if self.live.len() >= before {
-            return Err("compaction did not free a note slot".into());
+            return Err(if self.report.pending > 0 {
+                "NotebookLM is still processing the merged text source; run publish again later"
+            } else {
+                "compaction did not free a note slot"
+            }
+            .into());
         }
         Ok(())
     }
@@ -566,33 +758,100 @@ impl<R: Remote> Publisher<'_, R> {
         Ok(self.store.db.last_insert_rowid())
     }
 
+    /// Chats inside a backlog source that NotebookLM has not finished ingesting: they are
+    /// neither packed again nor published as notes.
+    fn held(&self) -> Result<HashSet<i64>> {
+        let members: Vec<String> = self
+            .store
+            .db
+            .prepare("SELECT members FROM nb_source WHERE notebook=? AND state<>'done' AND members LIKE '[[%'")?
+            .query_map([&self.notebook], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut held = HashSet::new();
+        for list in members {
+            for (key, ..) in serde_json::from_str::<Vec<Packed>>(&list)? {
+                held.extend(
+                    key.strip_prefix("chat:")
+                        .and_then(|n| n.parse::<i64>().ok()),
+                );
+            }
+        }
+        Ok(held)
+    }
+
     /// Sends the backlog as text sources, keeping some source slots for compaction.
     fn pack(&mut self) -> Result<()> {
-        let chats = backlog(self.store, self.limits)?;
+        let held = self.held()?;
+        let mut chats = backlog(self.store, self.limits)?;
+        chats.retain(|c| !held.contains(c));
         if chats.is_empty() {
             return Ok(());
         }
         let reserve = (self.limits.sources / 10).max(1);
         let mut used = self.remote.notebook(&self.notebook)?.sources.len();
         let mut queue = chats.as_slice();
+        let mut jobs = Vec::new();
         while used + reserve < self.limits.sources {
             let Some(batch) = next_batch(self.store, &mut queue, self.limits)? else {
                 break;
             };
-            let job = self.journal_source(&batch.body, &serde_json::to_string(&batch.members)?)?;
-            // Not readable as sent: these chats are published as notes instead.
-            if !self.finish_source(job)? {
-                break;
-            }
+            jobs.push(self.journal_source(&batch.body, &serde_json::to_string(&batch.members)?)?);
             used += 1;
+        }
+        self.finish_backlog(&jobs)
+    }
+
+    /// Sends every journaled backlog source, then verifies them; safe to repeat. One that
+    /// does not read back is dropped, so its chats are published as notes instead.
+    fn finish_backlog(&mut self, jobs: &[i64]) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let mut sources: Vec<(String, String, String)> = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            sources.push(self.store.db.query_row(
+                "SELECT title,body,members FROM nb_source WHERE id=?",
+                [job],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?);
+        }
+        let texts: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(title, body, _)| (title.as_str(), body.as_str()))
+            .collect();
+        let delivered = deliver(self.remote, &self.notebook, &texts)?;
+        for ((job, (title, _, members)), delivery) in jobs.iter().zip(&sources).zip(delivered) {
+            match delivery {
+                Delivery::Verified(source) => {
+                    let tx = self.store.db.transaction()?;
+                    for (key, items, part) in serde_json::from_str::<Vec<Packed>>(members)? {
+                        seal(&tx, &key, &items, part)?;
+                    }
+                    tx.execute(
+                        "UPDATE nb_source SET remote_id=?, state='done' WHERE id=?",
+                        params![source, job],
+                    )?;
+                    tx.commit()?;
+                    self.report.sources += 1;
+                }
+                Delivery::Rejected => {
+                    self.store
+                        .db
+                        .execute("DELETE FROM nb_source WHERE id=?", [job])?;
+                    self.report.conflicts.push(format!(
+                        "{}; publishing those chats as notes",
+                        differs(title)
+                    ));
+                }
+                Delivery::Pending => self.report.pending += 1,
+            }
         }
         Ok(())
     }
 
-    /// Runs a journaled text source to its end; safe to repeat after any interruption.
-    /// `false`: a backlog source did not read back and was dropped, so nothing covers
-    /// its chats yet.
-    fn finish_source(&mut self, job: i64) -> Result<bool> {
+    /// Runs a journaled merge of notes to its end; safe to repeat after any interruption.
+    /// Notes are deleted only while the text source holding them reads back whole.
+    fn finish_source(&mut self, job: i64) -> Result<()> {
         let (title, body, members, state): (String, String, String, String) =
             self.store.db.query_row(
                 "SELECT title,body,members,state FROM nb_source WHERE id=?",
@@ -600,19 +859,14 @@ impl<R: Remote> Publisher<'_, R> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
         // Verified again on every attempt: notes are only deleted while the copy is whole.
-        let backlog = serde_json::from_str::<Vec<Packed>>(&members).ok();
-        let Some(source) = ensure_source(self.remote, &self.notebook, &title, &body)? else {
-            if backlog.is_none() {
-                return Err(differs(&title).into());
+        let delivery = deliver(self.remote, &self.notebook, &[(&title, &body)])?.pop();
+        let source = match delivery {
+            Some(Delivery::Verified(source)) => source,
+            Some(Delivery::Pending) => {
+                self.report.pending += 1;
+                return Ok(());
             }
-            self.store
-                .db
-                .execute("DELETE FROM nb_source WHERE id=?", [job])?;
-            self.report.conflicts.push(format!(
-                "{}; publishing those chats as notes",
-                differs(&title)
-            ));
-            return Ok(false);
+            _ => return Err(differs(&title).into()),
         };
         self.store.db.execute(
             "UPDATE nb_source SET remote_id=?, state='verified' WHERE id=?",
@@ -620,15 +874,6 @@ impl<R: Remote> Publisher<'_, R> {
         )?;
         if state == "adding" {
             self.report.sources += 1;
-        }
-        if let Some(packed) = backlog {
-            let tx = self.store.db.transaction()?;
-            for (key, items, part) in packed {
-                seal(&tx, &key, &items, part)?;
-            }
-            tx.execute("UPDATE nb_source SET state='done' WHERE id=?", [job])?;
-            tx.commit()?;
-            return Ok(true);
         }
         self.refresh()?;
         let members: Vec<i64> = serde_json::from_str(&members)?;
@@ -680,7 +925,7 @@ impl<R: Remote> Publisher<'_, R> {
         }
         tx.execute("UPDATE nb_source SET state='done' WHERE id=?", [job])?;
         tx.commit()?;
-        Ok(true)
+        Ok(())
     }
 
     /// Starts "Summ of <notebook>" with a summary; the old notebook stays as it is.
@@ -747,8 +992,12 @@ impl<R: Remote> Publisher<'_, R> {
                 i + 1,
                 &sha256_hex(piece.as_bytes())[..12]
             );
-            if ensure_source(self.remote, &new, &name, piece)?.is_none() {
-                return Err(differs(&name).into());
+            match deliver(self.remote, &new, &[(&name, piece)])?.pop() {
+                Some(Delivery::Verified(_)) => {}
+                Some(Delivery::Pending) => {
+                    return Err(format!("\"{name}\" is still processing; run publish again").into());
+                }
+                _ => return Err(differs(&name).into()),
             }
         }
 
@@ -778,6 +1027,14 @@ impl<R: Remote> Publisher<'_, R> {
         self.memory()
     }
 
+    fn held_sources(&self) -> Result<usize> {
+        Ok(self.store.db.query_row(
+            "SELECT count(*) FROM nb_source WHERE notebook=? AND state<>'done' AND members LIKE '[[%'",
+            [&self.notebook],
+            |r| r.get(0),
+        )?)
+    }
+
     fn resume(&mut self) -> Result<()> {
         if self.store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM nb_rollover WHERE old=? AND done=0)",
@@ -795,21 +1052,30 @@ impl<R: Remote> Publisher<'_, R> {
                 [],
             )?;
         }
-        let jobs: Vec<i64> = self
+        let jobs: Vec<(i64, bool)> = self
             .store
             .db
-            .prepare("SELECT id FROM nb_source WHERE notebook=? AND state<>'done' ORDER BY id")?
-            .query_map([&self.notebook], |r| r.get(0))?
+            .prepare("SELECT id, members LIKE '[[%' FROM nb_source WHERE notebook=? AND state<>'done' ORDER BY id")?
+            .query_map([&self.notebook], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for job in jobs {
+        let backlog: Vec<i64> = jobs.iter().filter(|j| j.1).map(|j| j.0).collect();
+        self.finish_backlog(&backlog)?;
+        // Counted again by `pack` and by the merges below.
+        self.report.pending = 0;
+        for (job, _) in jobs.into_iter().filter(|j| !j.1) {
             self.finish_source(job)?;
         }
+        self.report.pending += self.held_sources()?;
         Ok(())
     }
 
     /// Memory is published first so that it always holds its own notes.
     fn memory(&mut self) -> Result<()> {
-        let parts = memory_parts(self.store)?;
+        let parts = {
+            // Rebuilds the memory files, which an import also writes.
+            let _writer = self.store.writer()?;
+            memory_parts(self.store)?
+        };
         let mut index = 0;
         while index < parts.len() {
             let (title, body) = &parts[index];
@@ -823,10 +1089,72 @@ impl<R: Remote> Publisher<'_, R> {
         self.trim(MEMORY, parts.len() as i64)
     }
 
+    /// Everything `render` and the note title read, in one cheap query. Messages and file
+    /// links are only ever added, so their count and newest id stand for their content.
+    /// `None` while a web sync still has to finish the chat.
+    fn stamp(&self, cid: i64, key: &str) -> Result<Option<String>> {
+        let mut query = self.store.db.prepare_cached(
+            "SELECT json_array(c.title,
+                (SELECT email FROM account_email e WHERE e.service=c.service AND e.account=c.account),
+                (SELECT count(*) FROM message WHERE conversation_id=c.id),
+                (SELECT max(id) FROM message WHERE conversation_id=c.id),
+                (SELECT count(*) FROM file_link WHERE cid=c.id),
+                (SELECT group_concat(json_array(child,parent)) FROM branch_edge WHERE conversation_id=c.id),
+                (SELECT part FROM nb_sealed_part WHERE key=?2),
+                (SELECT count(*) FROM nb_sealed WHERE key=?2)),
+              EXISTS(SELECT 1 FROM web_sync_run r JOIN web_sync_item i ON i.run=r.id
+                WHERE r.service=c.service AND r.account=c.account AND i.cid=c.native_id AND i.done=0)
+             FROM conversation c WHERE c.id=?1",
+        )?;
+        let (inputs, incomplete): (String, bool) =
+            query.query_row(params![cid, key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((!incomplete).then(|| {
+            let version = env!("CARGO_PKG_VERSION");
+            let units = self.limits.note_units;
+            sha256_hex(format!("{version}\0{units}\0{inputs}").as_bytes())
+        }))
+    }
+
+    /// The number of notes of a chat that needs no rendering: nothing it is made of has
+    /// changed, and every note of it is still exactly as published.
+    fn unchanged(&self, key: &str, stamp: &str) -> Result<Option<usize>> {
+        let rows: Option<usize> = self
+            .store
+            .db
+            .prepare_cached("SELECT rows FROM nb_stamp WHERE notebook=? AND key=? AND stamp=?")?
+            .query_row(params![self.notebook, key, stamp], |r| r.get(0))
+            .optional()?;
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        let mut query = self.store.db.prepare_cached(
+            "SELECT remote_id,sha FROM nb_note WHERE notebook=? AND key=? AND pending_sha IS NULL",
+        )?;
+        let mut found = query.query(params![self.notebook, key])?;
+        let mut intact = 0;
+        while let Some(row) = found.next()? {
+            let (remote, sha): (Option<String>, Option<String>) = (row.get(0)?, row.get(1)?);
+            if remote.and_then(|id| self.live.get(&id)) != sha.as_ref() || sha.is_none() {
+                return Ok(None);
+            }
+            intact += 1;
+        }
+        Ok((intact == rows).then_some(rows))
+    }
+
     fn chat(&mut self, cid: i64) -> Result<()> {
         let key = format!("chat:{cid}");
         loop {
+            // Taken before rendering: a change in between is seen by the next run.
+            let Some(stamp) = self.stamp(cid, &key)? else {
+                return Ok(());
+            };
+            if let Some(notes) = self.unchanged(&key, &stamp)? {
+                self.report.skipped += notes;
+                return Ok(());
+            }
             let (base, parts) = chat_parts(self.store, cid, self.limits.note_units)?;
+            let conflicts = self.report.conflicts.len();
             let mut full = false;
             for part in &parts {
                 let items = json!({"m": part.ids, "f": part.links}).to_string();
@@ -840,6 +1168,10 @@ impl<R: Remote> Publisher<'_, R> {
             if !full {
                 if let Some(last) = parts.last() {
                     self.trim(&key, last.number.max(base))?;
+                }
+                // A conflict is reported again on every run until it is resolved.
+                if conflicts == self.report.conflicts.len() {
+                    self.stamps.push((key, stamp));
                 }
                 return Ok(());
             }
@@ -880,7 +1212,11 @@ fn chat_parts(store: &Store, cid: i64, limit: usize) -> Result<(i64, Vec<build::
         })
         .optional()?
         .unwrap_or(0);
-    let parts = build::render(&store.db, cid, Select::Unsealed(&key), base + 1, limit)?;
+    // One snapshot for all of its queries, even while an import is writing.
+    store.db.execute_batch("BEGIN DEFERRED")?;
+    let parts = build::render(&store.db, cid, Select::Unsealed(&key), base + 1, limit);
+    store.db.execute_batch("COMMIT")?;
+    let parts = parts?;
     Ok((base, parts))
 }
 
@@ -1038,6 +1374,28 @@ pub fn run(
         }
         (None, None) => return Err("give the notebook ID for the first publication".into()),
     };
+    // One publication at a time; the archive itself stays open to imports meanwhile.
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(store.root.join(".data/publish.lock"))?;
+    lock.try_lock()
+        .map_err(|_| "another publication is running")?;
+    store.db.execute_batch(STAMPS)?;
+    store.release_writer();
+    let report = publish(store, remote, account, notebook, limits);
+    store.reclaim_writer()?;
+    report
+}
+
+fn publish(
+    store: &mut Store,
+    remote: &mut impl Remote,
+    account: &str,
+    notebook: String,
+    limits: Limits,
+) -> Result<Report> {
     let mut publisher = Publisher {
         store,
         remote,
@@ -1046,28 +1404,38 @@ pub fn run(
         notebook,
         live: HashMap::new(),
         deleted: HashSet::new(),
+        queue: Vec::new(),
+        creating: 0,
         unverified: Vec::new(),
+        stamps: Vec::new(),
         report: Report::default(),
     };
-    publisher.resume()?;
-    publisher.memory()?;
-    publisher.pack()?;
-    let all = chats(publisher.store)?;
-    for (index, cid) in all.iter().enumerate() {
-        if index % 25 == 0 {
-            eprintln!("Publishing chats: {index}/{}", all.len());
+    step("check the notebook", || publisher.resume())?;
+    step("memory", || {
+        publisher.memory().and_then(|()| publisher.flush())
+    })?;
+    step("text sources", || publisher.pack())?;
+    step("notes", || {
+        let held = publisher.held()?;
+        let all = chats(publisher.store)?;
+        for (index, cid) in all.iter().enumerate() {
+            if index % 100 == 0 {
+                eprintln!("Publishing chats: {index}/{}", all.len());
+            }
+            if !held.contains(cid) {
+                publisher.chat(*cid)?;
+            }
         }
-        publisher.chat(*cid)?;
-    }
-    publisher.flush()?;
+        publisher.flush()
+    })?;
+    // The note count is already known; only the source list is asked for.
     let notebook = publisher.remote.notebook(&publisher.notebook)?;
-    let notes = publisher.remote.notes(&publisher.notebook)?.live.len();
     build::write_atomic(
         &publisher.store.root.join(STATUS_FILE),
         &serde_json::to_vec(&json!({
             "notebookId": publisher.notebook,
             "title": notebook.title,
-            "noteCount": notes,
+            "noteCount": publisher.live.len(),
             "sourceCount": notebook.sources.len(),
             "updatedAt": now_ms(),
         }))?,
@@ -1075,7 +1443,6 @@ pub fn run(
     Ok(publisher.report)
 }
 
-/// The fill level recorded by the last publication; `null` until one has run.
 pub fn status(root: &std::path::Path) -> Result<Value> {
     let mut status = match std::fs::read(root.join(STATUS_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,

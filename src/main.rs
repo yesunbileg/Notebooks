@@ -76,7 +76,13 @@ fn remote_command(command: &str, account: &str, rest: &[String]) -> Result<ExitC
                 rest.first().map(String::as_str),
                 limits()?,
             )?;
-            store.backup()?;
+            notebooks::time::step("backup", || store.backup())?;
+            if r.pending > 0 {
+                println!(
+                    "Text sources still processing in NotebookLM: {} (checked again on the next publish)",
+                    r.pending
+                );
+            }
             println!(
                 "Notes: {} created, {} updated, {} unchanged, {} freed\nText sources added: {}  Rollovers: {}",
                 r.created, r.updated, r.skipped, r.deleted, r.sources, r.rollovers

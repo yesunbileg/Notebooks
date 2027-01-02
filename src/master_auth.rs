@@ -39,8 +39,8 @@ fn call_helper(payload: &Value) -> Result<Value> {
     let out = child
         .wait_with_output()
         .map_err(|_| "failed to wait for gpsoauth helper")?;
-    let v: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| "invalid response from gpsoauth helper")?;
+    let v: Value =
+        serde_json::from_slice(&out.stdout).map_err(|_| "invalid response from gpsoauth helper")?;
     if v["ok"].as_bool() != Some(true) {
         let msg = v["error"]
             .as_str()

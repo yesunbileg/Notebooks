@@ -158,8 +158,7 @@ pub fn clear_master(account: &str) -> Result<()> {
     Ok(())
 }
 
-
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Jar {
     cookies: BTreeMap<String, String>,
     pub changed: bool,

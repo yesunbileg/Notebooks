@@ -93,6 +93,14 @@ pub fn stamp(utc_ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}-{:02}-{:02}", t / 3600, t / 60 % 60)
 }
 
+/// Runs `work` and reports how long it took, on stderr so command output stays as it was.
+pub fn step<T>(name: &str, work: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = work();
+    eprintln!("⏱ {name}: {:.1}s", start.elapsed().as_secs_f64());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

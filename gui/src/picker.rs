@@ -76,7 +76,13 @@ impl Picker {
                 ui.monospace(self.current.display().to_string());
             });
             ui.horizontal_wrapped(|ui| {
-                let path = widgets::field(ui, &mut self.path, "Paste path and press Enter", 320.0, true);
+                let path = widgets::field(
+                    ui,
+                    &mut self.path,
+                    "Paste path and press Enter",
+                    320.0,
+                    true,
+                );
                 if widgets::entered(ui, &path) {
                     let typed = PathBuf::from(self.path.trim());
                     if typed.is_dir() && typed.is_absolute() {

@@ -8,6 +8,9 @@ use crate::{
     session::{self, Jar},
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 const ORIGIN: &str = "https://notebook.google.com";
@@ -27,6 +30,9 @@ const RETRY_WAITS: [Duration; 4] = [
     Duration::from_secs(45),
 ];
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+/// Writes in flight at once; `NOTEBOOKS_PARALLEL` overrides. A 429 pauses all of them.
+const DEFAULT_PARALLEL: usize = 8;
+const MAX_PARALLEL: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
@@ -42,11 +48,54 @@ pub struct Inventory {
     pub deleted: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Notebook {
     pub title: String,
     /// `(source id, title)`
     pub sources: Vec<(String, String)>,
+    /// Ingestion state by source id; a source the server says nothing about is absent.
+    pub states: HashMap<String, SourceState>,
+}
+
+/// What NotebookLM reports about a source in `source[3][1]`: 1 processing, 2 ready,
+/// 3 error, 5 preparing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceState {
+    Processing,
+    Ready,
+    Failed,
+}
+
+/// One note to write. `id: None` creates it first.
+pub struct NoteWrite {
+    pub id: Option<String>,
+    pub title: String,
+    pub content: String,
+}
+
+pub enum WriteEvent {
+    /// The server made an empty note; its id must be recorded even if filling it fails.
+    Created(String),
+    Saved,
+}
+
+fn write_note<R: Remote + ?Sized>(
+    remote: &mut R,
+    notebook: &str,
+    write: &NoteWrite,
+    emit: &mut dyn FnMut(WriteEvent) -> Result<()>,
+) -> Result<()> {
+    let created;
+    let id = match &write.id {
+        Some(id) => id,
+        None => {
+            created = remote.create_note(notebook)?;
+            emit(WriteEvent::Created(created.clone()))?;
+            &created
+        }
+    };
+    remote.update_note(notebook, id, &write.title, &write.content)?;
+    emit(WriteEvent::Saved)
 }
 
 pub trait Remote {
@@ -57,6 +106,32 @@ pub trait Remote {
     fn notebook(&mut self, notebook: &str) -> Result<Notebook>;
     fn add_text(&mut self, notebook: &str, title: &str, body: &str) -> Result<String>;
     fn source_text(&mut self, notebook: &str, source: &str) -> Result<String>;
+    /// Writes many notes, several at once where the transport can. `on_event` runs on
+    /// the calling thread with the index of the write.
+    fn write_notes(
+        &mut self,
+        notebook: &str,
+        writes: &[NoteWrite],
+        on_event: &mut dyn FnMut(usize, WriteEvent) -> Result<()>,
+    ) -> Result<()> {
+        for (index, write) in writes.iter().enumerate() {
+            write_note(self, notebook, write, &mut |event| on_event(index, event))?;
+        }
+        Ok(())
+    }
+    /// Adds many text sources `(title, body)`. `on_added` gets every id the server
+    /// returned, also when another addition fails.
+    fn add_texts(
+        &mut self,
+        notebook: &str,
+        texts: &[(&str, &str)],
+        on_added: &mut dyn FnMut(usize, String) -> Result<()>,
+    ) -> Result<()> {
+        for (index, (title, body)) in texts.iter().enumerate() {
+            on_added(index, self.add_text(notebook, title, body)?)?;
+        }
+        Ok(())
+    }
     fn delete_source(&mut self, notebook: &str, source: &str) -> Result<()>;
     /// `(notebook id, title)`
     fn notebooks(&mut self) -> Result<Vec<(String, String)>>;
@@ -99,7 +174,7 @@ fn is_auth_rejection(error: &str) -> bool {
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tokens {
     at: String,
     build: String,
@@ -224,23 +299,32 @@ pub fn parse_notebook(raw: &Value, id: &str) -> Result<Notebook> {
         return Err(unknown(&format!("id mismatch: got {}", nb[2])).into());
     }
     let mut sources = Vec::new();
+    let mut states = HashMap::new();
     let list = match &nb[1] {
         Value::Null => &[][..],
         Value::Array(items) => items.as_slice(),
         other => return Err(unknown(&format!("sources not array: {other}")).into()),
     };
     for source in list {
-        sources.push((
-            source[0][0]
-                .as_str()
-                .ok_or_else(|| unknown("source id missing"))?
-                .to_owned(),
-            source[1].as_str().unwrap_or_default().to_owned(),
-        ));
+        let id = source[0][0]
+            .as_str()
+            .ok_or_else(|| unknown("source id missing"))?
+            .to_owned();
+        let state = match source[3][1].as_u64() {
+            Some(1 | 5) => Some(SourceState::Processing),
+            Some(2) => Some(SourceState::Ready),
+            Some(3) => Some(SourceState::Failed),
+            _ => None,
+        };
+        if let Some(state) = state {
+            states.insert(id.clone(), state);
+        }
+        sources.push((id, source[1].as_str().unwrap_or_default().to_owned()));
     }
     Ok(Notebook {
         title: nb[0].as_str().unwrap_or_default().to_owned(),
         sources,
+        states,
     })
 }
 
@@ -272,6 +356,11 @@ pub struct Direct {
     stored: String,
     /// Held while this client may rewrite the saved session.
     _lock: Option<std::fs::File>,
+    /// Set after a 429; shared with the parallel connections so that all of them wait.
+    pause: Arc<Mutex<Instant>>,
+    /// A parallel connection never rotates, re-authenticates, or saves the session.
+    worker: bool,
+    width: usize,
 }
 
 impl Direct {
@@ -306,6 +395,9 @@ impl Direct {
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(600)))
             .user_agent(USER_AGENT)
+            // Keeps one live TLS connection per parallel writer.
+            .max_idle_connections(2 * MAX_PARALLEL)
+            .max_idle_connections_per_host(MAX_PARALLEL)
             .build()
             .into();
         let stored = jar.header();
@@ -321,7 +413,94 @@ impl Direct {
             verified_rpc: false,
             last_rotate: Instant::now(),
             retry_waits: RETRY_WAITS,
+            pause: Arc::new(Mutex::new(Instant::now())),
+            worker: false,
+            width: std::env::var("NOTEBOOKS_PARALLEL")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .map_or(DEFAULT_PARALLEL, |n: usize| n.clamp(1, MAX_PARALLEL)),
         }
+    }
+
+    /// A second connection with the same session, for one fan-out.
+    fn fork(&self, index: usize) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            origin: self.origin.clone(),
+            account: self.account.clone(),
+            jar: self.jar.clone(),
+            tokens: self.tokens.clone(),
+            request: self.request + index as u64,
+            verified_rpc: false,
+            last_rotate: Instant::now(),
+            retry_waits: self.retry_waits,
+            stored: String::new(),
+            _lock: None,
+            pause: Arc::clone(&self.pause),
+            worker: true,
+            width: 1,
+        }
+    }
+
+    /// Runs `job` for `0..count` on several connections and hands its events to
+    /// `on_event` on this thread. After the first failure no new job starts. Returns the
+    /// jobs refused at sign-in: nothing was applied, so the caller repeats them on
+    /// `self`, which can re-authenticate.
+    fn fan_out<E: Send>(
+        &mut self,
+        count: usize,
+        job: impl Fn(&mut Self, usize, &mut dyn FnMut(E) -> Result<()>) -> Result<()> + Sync,
+        on_event: &mut dyn FnMut(usize, E) -> Result<()>,
+    ) -> Result<Vec<usize>> {
+        let width = self.width.min(count);
+        let forks: Vec<Self> = (0..width).map(|i| self.fork(i)).collect();
+        self.request += 100_000 * (count as u64 * 2 + 1);
+        let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let mut refused = Vec::new();
+        let mut failure: Option<String> = None;
+        std::thread::scope(|scope| {
+            let (send, events) = mpsc::channel::<(usize, std::result::Result<E, String>)>();
+            for mut client in forks {
+                let (send, next, stop, job) = (send.clone(), &next, &stop, &job);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let done = job(&mut client, index, &mut |event| {
+                            send.send((index, Ok(event)))
+                                .map_err(|_| "publication stopped".into())
+                        });
+                        if let Err(e) = done {
+                            let _ = send.send((index, Err(e.to_string())));
+                        }
+                    }
+                });
+            }
+            drop(send);
+            // Drained to the end: every id the server handed out gets recorded.
+            for (index, event) in events {
+                let error = match event {
+                    Ok(event) => on_event(index, event).err().map(|e| e.to_string()),
+                    Err(e) if self.origin == ORIGIN && is_auth_rejection(&e) => {
+                        refused.push(index);
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+                if let Some(error) = error {
+                    stop.store(true, Ordering::Relaxed);
+                    failure.get_or_insert(error);
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        // Jobs that no connection took because all of them were refused.
+        refused.extend(next.load(Ordering::Relaxed).min(count)..count);
+        Ok(refused)
     }
 
     /// Applies every `Set-Cookie` header and reports whether any cookie changed.
@@ -365,6 +544,9 @@ impl Direct {
     ) -> Result<String> {
         let mut waits = self.retry_waits.into_iter();
         loop {
+            let until = *self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            let mut limited = false;
             let (error, retry_after) = match send(self) {
                 Ok(response) => {
                     let status = response.status().as_u16();
@@ -373,6 +555,7 @@ impl Direct {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok()?.trim().parse().ok())
                         .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+                    limited = status == 429;
                     match self.read(response) {
                         Ok(text) => return Ok(text),
                         // A failed read of a 2xx answer is a connection lost mid-body.
@@ -400,7 +583,13 @@ impl Direct {
             let Some(wait) = waits.next() else {
                 return Err(error);
             };
-            std::thread::sleep(retry_after.map_or(wait, |after| after.max(wait)));
+            let wait = retry_after.map_or(wait, |after| after.max(wait));
+            if limited {
+                let mut until = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+                *until = (*until).max(Instant::now() + wait);
+            } else {
+                std::thread::sleep(wait);
+            }
         }
     }
 
@@ -479,7 +668,9 @@ impl Direct {
 
     fn rpc(&mut self, method: &str, args: Value, notebook: Option<&str>) -> Result<Value> {
         match self.rpc_once(method, &args, notebook) {
-            Err(e) if self.origin == ORIGIN && is_auth_rejection(&e.to_string()) => {
+            Err(e)
+                if !self.worker && self.origin == ORIGIN && is_auth_rejection(&e.to_string()) =>
+            {
                 let tokens = self.tokens.take();
                 if self.reauthenticate().is_err() {
                     self.tokens = tokens;
@@ -492,7 +683,7 @@ impl Direct {
     }
 
     fn rpc_once(&mut self, method: &str, args: &Value, notebook: Option<&str>) -> Result<Value> {
-        if self.origin == ORIGIN && self.last_rotate.elapsed() >= ROTATE_INTERVAL {
+        if !self.worker && self.origin == ORIGIN && self.last_rotate.elapsed() >= ROTATE_INTERVAL {
             let _ = self.rotate_cookies();
         }
         let tokens = self.tokens.take().ok_or("NotebookLM session not started")?;
@@ -527,7 +718,9 @@ fn should_persist_rotated_cookies(origin: &str, changed: bool, verified_rpc: boo
 
 impl Drop for Direct {
     fn drop(&mut self) {
-        if should_persist_rotated_cookies(&self.origin, self.jar.changed, self.verified_rpc) {
+        if !self.worker
+            && should_persist_rotated_cookies(&self.origin, self.jar.changed, self.verified_rpc)
+        {
             // Never replace a known session with rotations from a rejected/failed RPC.
             // A session captured (or removed) while this ran wins over our rotation.
             if session::load_cookies(&self.account).is_ok_and(|s| s.header() == self.stored) {
@@ -538,6 +731,51 @@ impl Drop for Direct {
 }
 
 impl Remote for Direct {
+    fn write_notes(
+        &mut self,
+        notebook: &str,
+        writes: &[NoteWrite],
+        on_event: &mut dyn FnMut(usize, WriteEvent) -> Result<()>,
+    ) -> Result<()> {
+        let mut created: Vec<Option<String>> = vec![None; writes.len()];
+        let refused = self.fan_out(
+            writes.len(),
+            |client, i, emit| write_note(client, notebook, &writes[i], emit),
+            &mut |i, event| {
+                if let WriteEvent::Created(id) = &event {
+                    created[i] = Some(id.clone());
+                }
+                on_event(i, event)
+            },
+        )?;
+        for i in refused {
+            let write = NoteWrite {
+                id: writes[i].id.clone().or_else(|| created[i].take()),
+                title: writes[i].title.clone(),
+                content: writes[i].content.clone(),
+            };
+            write_note(self, notebook, &write, &mut |event| on_event(i, event))?;
+        }
+        Ok(())
+    }
+
+    fn add_texts(
+        &mut self,
+        notebook: &str,
+        texts: &[(&str, &str)],
+        on_added: &mut dyn FnMut(usize, String) -> Result<()>,
+    ) -> Result<()> {
+        let refused = self.fan_out(
+            texts.len(),
+            |client, i, emit| emit(client.add_text(notebook, texts[i].0, texts[i].1)?),
+            on_added,
+        )?;
+        for i in refused {
+            on_added(i, self.add_text(notebook, texts[i].0, texts[i].1)?)?;
+        }
+        Ok(())
+    }
+
     fn notes(&mut self, notebook: &str) -> Result<Inventory> {
         parse_notes(&self.rpc("cFji9", json!([notebook]), Some(notebook))?)
     }
