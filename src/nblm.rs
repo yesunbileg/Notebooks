@@ -803,7 +803,9 @@ impl Remote for Direct {
     }
 
     fn delete_notes(&mut self, notebook: &str, ids: &[String]) -> Result<()> {
-        self.rpc("AH0mwd", json!([notebook, null, ids]), Some(notebook))?;
+        for chunk in ids.chunks(50) {
+            self.rpc("AH0mwd", json!([notebook, null, chunk]), Some(notebook))?;
+        }
         Ok(())
     }
 

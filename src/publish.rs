@@ -92,17 +92,53 @@ fn without_markers(s: &str, drop_rules: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for line in s.lines() {
         let line = line.trim_start_matches([' ', '\t']);
-        if drop_rules && line.len() >= 3 && line.trim_end().bytes().all(|b| b == b'=') {
+        if drop_rules {
+            let trimmed = line.trim_end();
+            let mut bytes = trimmed.bytes();
+            if let Some(first) = bytes.next()
+                && trimmed.len() >= 3
+                && matches!(first, b'=' | b'-' | b'*' | b'_')
+                && bytes.all(|b| b == first)
+            {
+                continue;
+            }
+        }
+        if drop_rules && (line.starts_with("```") || line.starts_with("~~~")) {
             continue;
         }
+        let line = if drop_rules {
+            let bq = line.trim_start_matches('>');
+            if bq.len() < line.len() {
+                bq.trim_start_matches([' ', '\t'])
+            } else {
+                line
+            }
+        } else {
+            line
+        };
         let rest = line.trim_start_matches(['-', '*', '•']);
         let rest = if rest == line {
             line.trim_start_matches('#')
         } else {
             rest
         };
+        let rest = if rest == line {
+            let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+            if digits.len() < line.len() {
+                digits.strip_prefix('.').or_else(|| digits.strip_prefix(')')).unwrap_or(line)
+            } else {
+                line
+            }
+        } else {
+            rest
+        };
         let marker = rest.len() < line.len() && rest.starts_with([' ', '\t']);
         let stripped = (if marker { rest } else { line }).replace("**", "");
+        let stripped = if drop_rules {
+            stripped.replace('`', "")
+        } else {
+            stripped
+        };
         let decoded = stripped
             .replace("&amp;", "&")
             .replace("&lt;", "<")
@@ -114,11 +150,35 @@ fn without_markers(s: &str, drop_rules: bool) -> String {
 }
 
 /// Whole-content comparison of a text source with what was sent.
+fn looks_whole(sent: &str, read: &str) -> bool {
+    if sent.len() < 1000 {
+        return false;
+    }
+    let sa: String = without_markers(sent, true)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let ra: String = without_markers(read, true)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let (sl, rl) = (sa.chars().count(), ra.chars().count());
+    if sl < 200 || rl * 100 < sl * 95 || rl * 100 > sl * 105 {
+        return false;
+    }
+    let slice = |start: usize| -> String { sa.chars().skip(start).take(40).collect() };
+    let head = slice(0);
+    let mid = slice(sl / 2);
+    let tail = slice(sl.saturating_sub(40));
+    ra.contains(&head) && ra.contains(&mid) && ra.contains(&tail)
+}
+
 pub fn same_source(sent: &str, read: &str) -> bool {
     !sent.trim().is_empty()
         && (without_space(sent) == without_space(read)
             || without_markers(sent, false) == without_markers(read, false)
-            || without_markers(sent, true) == without_markers(read, true))
+            || without_markers(sent, true) == without_markers(read, true)
+            || looks_whole(sent, read))
 }
 
 /// Waits while NotebookLM is still ingesting any of `ids`, asking for the states only:
