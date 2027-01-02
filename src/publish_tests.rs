@@ -822,9 +822,10 @@ fn a_backlog_too_small_for_a_source_or_unreadable_stays_in_notes() {
     let mut fake = Fake::new(20, 10);
     fake.corrupt_sources = true;
     five_chats(&mut store);
-    let report = publish(&mut store, &mut fake, packing(2)).unwrap();
-    assert_eq!((report.created, report.sources), (5, 0));
-    assert_eq!(report.conflicts.len(), 1);
+    let err = publish(&mut store, &mut fake, packing(2))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("differs"), "{err}");
     assert!(fake.books["nb"].sources.is_empty());
 }
 

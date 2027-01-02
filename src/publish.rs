@@ -838,10 +838,7 @@ impl<R: Remote> Publisher<'_, R> {
                     self.store
                         .db
                         .execute("DELETE FROM nb_source WHERE id=?", [job])?;
-                    self.report.conflicts.push(format!(
-                        "{}; publishing those chats as notes",
-                        differs(title)
-                    ));
+                    return Err(differs(title).into());
                 }
                 Delivery::Pending => self.report.pending += 1,
             }
