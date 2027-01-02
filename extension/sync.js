@@ -35,13 +35,26 @@ async function syncBatch({
     if (typeof rateLimit === "function") return rateLimit(() => invoke(op, id, item), op);
     return invoke(op, id, item);
   };
-  // One file at a time within a batch: two chats can hold the same content, and the
-  // host assembles chunks by content.
-  let lastFile = Promise.resolve();
-  const withFileSlot = fn => {
-    const turn = lastFile.then(() => (typeof fileLimit === "function" ? fileLimit(fn) : fn()));
-    lastFile = turn.catch(() => {});
+  // Files download side by side, as many as `fileLimit` lets through (one without it).
+  // The same reference twice in a chat shares the host's staging file, so it waits.
+  const turns = new Map();
+  const withFileSlot = (key, fn) => {
+    const slot = typeof fileLimit === "function" ? key : "";
+    const turn = (turns.get(slot) ?? Promise.resolve()).then(() =>
+      typeof fileLimit === "function" ? fileLimit(fn) : fn(),
+    );
+    turns.set(slot, turn.catch(() => {}));
     return turn;
+  };
+  // Wall-clock seconds of each step, for the popup.
+  const seconds = {};
+  const timed = async (name, work) => {
+    const start = Date.now();
+    try {
+      return await work();
+    } finally {
+      seconds[name] = Math.round(((seconds[name] || 0) + (Date.now() - start) / 1000) * 10) / 10;
+    }
   };
   const page = failures ? { batch: limit + 1, deferred: [...failures.keys()] } : {};
   let job = await host({ op: "sync-state", ...page });
@@ -49,18 +62,35 @@ async function syncBatch({
   if (restart || job.run === null) {
     if (["claude", "claude_duet", "chatgpt", "chatgpt_dots", "chatgpt_codex", "gemini"].includes(service)) {
       try {
-        const mem = await call("memory", account);
-        if (mem?.op !== "memory" || mem.service !== service || mem.account !== account)
-          throw Error("Memory identity mismatch");
-        await host(mem);
+        await timed("memory", async () => {
+          const mem = await call("memory", account);
+          if (mem?.op !== "memory" || mem.service !== service || mem.account !== account)
+            throw Error("Memory identity mismatch");
+          await host(mem);
+        });
       } catch (error) {
         if (!failures || /identity|account switched|cancelled/i.test(error.message)) throw error;
         failures.memory = error.message;
       }
     }
-    const items = await call("list", account);
+    const known = [];
+    // ChatGPT lists newest first, so it can stop where nothing has changed.
+    if (service === "chatgpt") {
+      try {
+        for (let offset = 0; Number.isInteger(offset); ) {
+          const reply = await host({ op: "sync-known", offset });
+          if (Array.isArray(reply.items)) known.push(...reply.items);
+          offset = reply.next;
+        }
+      } catch (error) {
+        // An older host has no such operation: list everything.
+        if (error?.code !== "HOST_REJECTED") throw error;
+        known.length = 0;
+      }
+    }
+    const items = await timed("list", () => call("list", account, known.length ? known : undefined));
     if (!Array.isArray(items)) throw Error("Unrecognized inventory");
-    job = await host({ op: "sync-start", items, ...page });
+    job = await host({ op: "sync-start", items, full: !known.length, ...page });
     if (job.missing)
       warning = job.missing.missing + " of " + job.missing.previous +
         " previously listed chats are missing. Check the account; the archive keeps them.";
@@ -78,6 +108,7 @@ async function syncBatch({
     linked: 0,
     filesPending: 0,
     prepared: job.prepared,
+    seconds,
     ...(warning ? { warning } : {}),
   };
   const refDescriptor = ref => {
@@ -142,6 +173,8 @@ async function syncBatch({
           }
         }
       }
+      const downloads = [];
+      let broken = false;
       for (let ri = 0; ri < refs.length; ri++) {
         if (verifiedIdx.has(ri)) {
           report.filesVerified++;
@@ -151,7 +184,9 @@ async function syncBatch({
         }
         const ref = refs[ri],
           desc = descs[ri];
-        await withFileSlot(async () => {
+        const download = async () => {
+          // A failed file fails the chat; the ones not yet started are left for the retry.
+          if (broken) return;
           const file = await call("file", account, ref);
           if (file.id !== cid || file.account !== account || file.service !== service)
             throw Error("File identity changed");
@@ -189,8 +224,19 @@ async function syncBatch({
           if (typeof sha !== "string" || stored.id !== sha.slice(0, 12)) throw Error("File digest mismatch");
           report.filesVerified++;
           report.linked += stored.linked;
-        });
+        };
+        downloads.push(
+          withFileSlot(cid + "\n" + JSON.stringify(desc ?? ref), () =>
+            download().catch(error => {
+              broken = true;
+              throw error;
+            }),
+          ),
+        );
       }
+      // Every started download ends before the chat is judged, so nothing runs on.
+      const failed = (await Promise.allSettled(downloads)).find(r => r.status === "rejected");
+      if (failed) throw failed.reason;
       for (const k of ["new", "changed", "skipped"]) report[k] += saved[k];
     } else report.empty++;
     await host({ op: "sync-ack", run: job.run, id: cid, empty, ...(data.emptyAnswers ? { volatile: true } : {}) });
@@ -220,7 +266,9 @@ async function syncBatch({
     }
   };
   // Chats already started finish before a fatal error is reported, so nothing runs on.
-  await Promise.all(Array.from({ length: Math.min(Math.max(1, parallel), queue.length) }, worker));
+  await timed("chats", () =>
+    Promise.all(Array.from({ length: Math.min(Math.max(1, parallel), queue.length) }, worker)),
+  );
   if (fatal) throw fatal;
   if (failures?.size && pending.length <= limit) {
     // Build the chats that did import before reporting the ones that did not.
@@ -229,7 +277,7 @@ async function syncBatch({
     throw Error(failures.size + " unreadable chats pending. First: " + id + " (" + reason + ")");
   }
   if (report.done === report.total) {
-    const { built } = await host({ op: "sync-finish", run: job.run });
+    const { built } = await timed("build", () => host({ op: "sync-finish", run: job.run }));
     Object.assign(report, { built, prepared: true });
     progress(report);
   }

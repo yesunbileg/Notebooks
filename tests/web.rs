@@ -326,3 +326,33 @@ fn persistent_native_loop_handles_multiple_frames_in_one_process() {
     assert_eq!(r2["new"], 1);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_finished_list_is_handed_back_so_a_short_list_can_stop_early() {
+    let root = std::env::temp_dir().join(format!("nb-known-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    notebooks::store::Store::setup(&root).unwrap();
+    let send = |mut v: Value| {
+        v["version"] = json!(1);
+        v["account"] = json!("a");
+        notebooks::checkpoint::handle(&root, &v, "chatgpt").unwrap()
+    };
+    let known = || send(json!({"op":"sync-known","offset":0}));
+    assert_eq!(known()["items"], json!([]), "nothing listed yet");
+
+    let item = json!({"id":"c1","title":"T","revision":"r1"});
+    let run = send(json!({"op":"sync-start","items":[item, "c2"],"full":true}))["run"].clone();
+    send(json!({"op":"sync-ack","run":run,"id":"c1","empty":true}));
+    assert_eq!(
+        known()["items"],
+        json!([{"id":"c1","title":"T","revision":"r1","done":true}, {"id":"c2","done":false}])
+    );
+
+    // The same descriptor merged back by a short list stays imported.
+    let again = send(json!({"op":"sync-start","items":[item, "c2"],"full":false}));
+    assert_eq!(
+        (again["done"].as_i64(), again["total"].as_i64()),
+        (Some(1), Some(2))
+    );
+    fs::remove_dir_all(&root).unwrap();
+}

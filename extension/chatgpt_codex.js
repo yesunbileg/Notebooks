@@ -159,7 +159,20 @@ async function chatgpt_codex(operation, expected, id, envelope) {
   if (discovering || operation === "list") {
     // Verified live: /backend-api/wham/tasks/list?limit=20&task_filter={current|archived|all} -> {cursor, items}
     // Note: task_filter=completed returns HTTP 400 and must not be used.
-    const ids = new Set();
+    const ids = new Map();
+    // A task with an `updated_at` is read again only when it or its status changes.
+    const remember = (tid, item) => {
+      const revision = Number.isFinite(item.updated_at)
+        ? JSON.stringify([item.updated_at, item.task_status_display ?? null])
+        : "";
+      const prior = ids.get(tid);
+      ids.set(
+        tid,
+        revision && (prior === undefined || prior.revision === revision)
+          ? { id: tid, title: typeof item.title === "string" ? item.title : "", revision }
+          : tid,
+      );
+    };
     const paginate = async baseUrl => {
       let cursor = null;
       const seenCursors = new Set();
@@ -173,7 +186,7 @@ async function chatgpt_codex(operation, expected, id, envelope) {
         for (const item of page.items) {
           const tid = typeof item?.id === "string" ? item.id : typeof item?.task_id === "string" ? item.task_id : "";
           assert(item && typeof item === "object" && tid.length > 0, "Invalid Codex task list item");
-          ids.add(tid);
+          remember(tid, item);
         }
         if (discovering && ids.size) return;
         const next = typeof page.cursor === "string" && page.cursor ? page.cursor : null;
@@ -202,12 +215,13 @@ async function chatgpt_codex(operation, expected, id, envelope) {
       for (const item of codexTasks.items) {
         const tid = typeof item?.id === "string" ? item.id : typeof item?.task_id === "string" ? item.task_id : "";
         assert(item && typeof item === "object" && tid.length > 0, "Invalid legacy Codex task item");
-        ids.add(tid);
+        // The newer lists know more about a task they both have.
+        if (!ids.has(tid)) remember(tid, item);
       }
     }
     await recheckAccount();
     if (discovering) return { id: key, label, hasContent: ids.size > 0 };
-    return [...ids];
+    return [...ids.values()];
   }
 
   assert(operation === "read" && typeof id === "string" && /^[A-Za-z0-9._:-]+$/.test(id), "Invalid Codex task id");

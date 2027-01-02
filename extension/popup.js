@@ -2,9 +2,9 @@ const el = id => document.getElementById(id);
 if (typeof chrome !== "undefined" && chrome.runtime?.getManifest && el("version")) {
   el("version").textContent = "v" + chrome.runtime.getManifest().version;
 }
-// Keeps the parallel-account input inside 1–16 and returns the value used.
+// Keeps the parallel-account input inside 1–64 and returns the value used.
 function readConcurrency() {
-  const value = Math.max(1, Math.min(16, Math.floor(Number(el("concurrency").value) || 4)));
+  const value = Math.max(1, Math.min(64, Math.floor(Number(el("concurrency").value) || 64)));
   el("concurrency").value = String(value);
   return value;
 }
@@ -168,6 +168,14 @@ function renderState(state) {
     else if (a.status === "cancelled") st.textContent = "stopped";
     else if (a.status === "unsupported") st.textContent = "Unavailable";
     else st.textContent = "queued";
+    if (a.seconds) st.textContent += " · " + a.seconds + "s";
+    const times = Object.entries(a.steps || {});
+    if (times.length) {
+      const detail = document.createElement("div");
+      detail.className = "times";
+      detail.textContent = times.map(([step, s]) => step + " " + s + "s").join(" · ");
+      left.appendChild(detail);
+    }
     row.append(left, st);
     list.appendChild(row);
   }

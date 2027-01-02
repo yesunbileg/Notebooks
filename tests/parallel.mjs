@@ -12,9 +12,9 @@ const loadAccounts = (extra = {}) =>
   );
 const loadSync = () => runInNewContext("(" + src("sync.js") + ")");
 
-test("parallel pool respects default concurrency 4 and starts next account immediately", async () => {
+test("parallel pool runs every account by default, respects an explicit limit and starts next account immediately", async () => {
   const { syncAccounts, DEFAULT_CONCURRENCY } = loadAccounts();
-  assert.equal(DEFAULT_CONCURRENCY, 4);
+  assert.equal(DEFAULT_CONCURRENCY, 64);
   const syncBatch = loadSync();
   const accounts = new Map();
   for (const [svc, n] of [
@@ -229,7 +229,7 @@ test("parallel memory sync isolates failures and runs concurrently", async () =>
   assert.match(res.find(r => !r.ok).error, /Account switched/);
 });
 
-test("file concurrency semaphore caps simultaneous large file transfers", async () => {
+test("files download side by side, capped per account", async () => {
   const { syncAccounts } = loadAccounts();
   const syncBatch = loadSync();
   const accounts = new Map();
@@ -243,6 +243,8 @@ test("file concurrency semaphore caps simultaneous large file transfers", async 
   }
   let fileInFlight = 0,
     maxFileInFlight = 0;
+  const perAccount = new Map();
+  let maxPerAccount = 0;
   const invoke = async (tab, op, key, id) => {
     if (op === "identify") return [...accounts.values()].find(a => a.tabs[0].id === tab.id)?.account;
     if (op === "memory") return { op: "memory", service: "claude", account: key };
@@ -255,14 +257,17 @@ test("file concurrency semaphore caps simultaneous large file transfers", async 
         id,
         title: "T",
         sourceCount: 1,
-        files: 1,
-        refs: [{ cid: id }],
+        files: 3,
+        refs: [1, 2, 3].map(n => ({ cid: id, path: "f" + n })),
         messages: [{ id: "m1", role: "user", at: 1000, text: "hi" }],
       };
     if (op === "file") {
       fileInFlight++;
       maxFileInFlight = Math.max(maxFileInFlight, fileInFlight);
+      perAccount.set(key, (perAccount.get(key) || 0) + 1);
+      maxPerAccount = Math.max(maxPerAccount, perAccount.get(key));
       await new Promise(r => setTimeout(r, 30));
+      perAccount.set(key, perAccount.get(key) - 1);
       fileInFlight--;
       return { id: id.cid, service: "claude", account: key, op: "file", sha: "0123456789abcdef" };
     }
@@ -294,7 +299,8 @@ test("file concurrency semaphore caps simultaneous large file transfers", async 
     res.results.every(r => r.ok),
     true,
   );
-  assert.equal(maxFileInFlight, 2);
+  assert.equal(maxPerAccount, 2);
+  assert.ok(maxFileInFlight > 2, "accounts do not wait for each other");
 });
 
 test("background worker continues sync when popup closes and restores state on reopen", async () => {
@@ -471,7 +477,7 @@ test("cross-service interleaving starts Claude, Gemini, and ChatGPT concurrently
   };
   const res = await syncAccounts({ accounts, invoke, send, syncBatch, concurrency: 4 });
   assert.equal(res.results.filter(r => r.ok).length, 13);
-  assert.equal(new Set(startedOrder.slice(0, 3)).size, 3);
+  assert.equal(new Set(startedOrder.slice(0, 4)).size, 3);
 });
 
 test("background worker hydrates persisted state on refresh after restart and uses only cached NotebookLM capacity", async () => {

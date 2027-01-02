@@ -76,8 +76,8 @@ pub struct Account {
 }
 
 /// Accounts the extension handles at once unless the app says otherwise.
-pub const DEFAULT_PARALLEL: u8 = 4;
-pub const MAX_PARALLEL: u8 = 16;
+pub const DEFAULT_PARALLEL: u8 = MAX_PARALLEL;
+pub const MAX_PARALLEL: u8 = 64;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Config {

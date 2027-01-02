@@ -48,12 +48,59 @@ fn snapshot(
     Ok(json!({"ok":true,"run":run,"total":total,"done":done,"pending":pending,"prepared":prepared}))
 }
 
+/// When each account's chat list was last read to its end.
+const LISTED: &str = "CREATE TABLE IF NOT EXISTS web_list_full(
+    service TEXT NOT NULL, account TEXT NOT NULL, at_s INTEGER NOT NULL,
+    PRIMARY KEY(service,account)
+) WITHOUT ROWID";
+
+/// The listed chats, a page at a time, so a list that is newest first can stop where
+/// nothing changed. Empty once a day: a full list finds whatever a short one cannot.
+fn known(
+    db: &rusqlite::Connection,
+    service: &str,
+    account: &str,
+    request: &Value,
+) -> Result<Value> {
+    // Keeps a reply well under the browser's 1 MB limit.
+    const PAGE: i64 = 2000;
+    db.execute_batch(LISTED)?;
+    let recent: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM web_list_full WHERE service=? AND account=? AND at_s>unixepoch()-86400)",
+        params![service, account],
+        |r| r.get(0),
+    )?;
+    if !recent {
+        return Ok(json!({"ok":true,"items":[],"next":null}));
+    }
+    let offset = request["offset"].as_i64().unwrap_or(0).max(0);
+    let mut query = db.prepare(
+        "SELECT i.cid,i.descriptor,i.done FROM web_sync_item i JOIN web_sync_run r ON i.run=r.id
+         WHERE r.service=? AND r.account=? ORDER BY i.ordinal LIMIT ? OFFSET ?",
+    )?;
+    let mut rows = query.query(params![service, account, PAGE, offset])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut item: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if !item.is_object() {
+            item = json!({"id": row.get::<_, String>(0)?});
+        }
+        item["done"] = json!(row.get::<_, bool>(2)?);
+        items.push(item);
+    }
+    let next = (items.len() as i64 == PAGE).then_some(offset + PAGE);
+    Ok(json!({"ok":true,"items":items,"next":next}))
+}
+
 pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
     let account = field(v, "account")?;
     let op = field(v, "op")?;
     let mut s = Store::open(root)?;
     if op == "sync-state" {
         return snapshot(&s.db, service, account, v);
+    }
+    if op == "sync-known" {
+        return known(&s.db, service, account, v);
     }
     if op == "sync-start" {
         let items = v["items"].as_array().ok_or("missing inventory")?;
@@ -123,6 +170,13 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
                         && items[i]["revision"].as_str().is_some_and(|s| !s.is_empty())
                 ])?;
             }
+        }
+        if v["full"] != false {
+            tx.execute_batch(LISTED)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO web_list_full VALUES(?,?,unixepoch())",
+                params![service, account],
+            )?;
         }
         tx.commit()?;
         let mut state = snapshot(&s.db, service, account, v)?;

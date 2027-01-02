@@ -1,8 +1,10 @@
 // Discover accounts from the actual document in each tab, including Brave containers.
 // Never read a default cookie jar or use a Gmail address as the archive identity.
-const DEFAULT_CONCURRENCY = 4;
-const MAX_CONCURRENCY = 16;
-const DEFAULT_FILE_CONCURRENCY = 2;
+// Every account has its own request budget, so by default all of them run at once.
+const DEFAULT_CONCURRENCY = 64;
+const MAX_CONCURRENCY = 64;
+// Files in flight per account.
+const DEFAULT_FILE_CONCURRENCY = 4;
 
 // Listing or reading a large account takes many requests. Each request has its own 30s
 // timeout inside the adapter; these only stop a hung tab and stay below MV3's 5 minutes.
@@ -11,7 +13,7 @@ const NETWORK_RETRY_WAITS_MS = [2000, 5000];
 
 const DEFAULT_SERVICE_LIMITS = {
   claude: {
-    maxConcurrent: 2,
+    maxConcurrent: 6,
     minIntervalMs: 0,
     timeoutMs: 45000,
     maxRetries: 3,
@@ -19,7 +21,7 @@ const DEFAULT_SERVICE_LIMITS = {
     maxBackoffMs: 8000,
   },
   claude_duet: {
-    maxConcurrent: 2,
+    maxConcurrent: 4,
     minIntervalMs: 0,
     timeoutMs: 45000,
     maxRetries: 3,
@@ -27,7 +29,7 @@ const DEFAULT_SERVICE_LIMITS = {
     maxBackoffMs: 8000,
   },
   gemini: {
-    maxConcurrent: 2,
+    maxConcurrent: 6,
     minIntervalMs: 0,
     timeoutMs: 45000,
     maxRetries: 3,
@@ -35,7 +37,7 @@ const DEFAULT_SERVICE_LIMITS = {
     maxBackoffMs: 8000,
   },
   chatgpt: {
-    maxConcurrent: 3,
+    maxConcurrent: 6,
     minIntervalMs: 0,
     timeoutMs: 60000,
     maxRetries: 3,
@@ -51,7 +53,7 @@ const DEFAULT_SERVICE_LIMITS = {
     maxBackoffMs: 5000,
   },
   chatgpt_codex: {
-    maxConcurrent: 2,
+    maxConcurrent: 4,
     minIntervalMs: 0,
     timeoutMs: 45000,
     maxRetries: 3,
@@ -141,11 +143,11 @@ function withTimeout(promiseFactory, timeoutMs, label) {
 }
 
 function createSemaphore(max) {
-  const limit = Math.max(1, Math.floor(Number(max) || 1));
+  let limit = Math.max(1, Math.floor(Number(max) || 1));
   let active = 0;
   const queue = [];
-  return async function acquire(fn) {
-    if (active >= limit) {
+  async function acquire(fn) {
+    while (active >= limit) {
       await new Promise(resolve => queue.push(resolve));
     }
     active++;
@@ -156,7 +158,12 @@ function createSemaphore(max) {
       const next = queue.shift();
       if (next) next();
     }
+  }
+  // The site pushed back: run half as many from now on.
+  acquire.shrink = () => {
+    limit = Math.ceil(limit / 2);
   };
+  return acquire;
 }
 
 function extractRetryAfterMs(err) {
@@ -265,7 +272,11 @@ function createServiceLimiter(service, overrides = {}) {
           }
           attempt++;
           const is429 = isRateLimitError(err);
-          if (is429) rateLimitHits++;
+          if (is429) {
+            rateLimitHits++;
+            // Requests already in flight fail together; shrink once per pause.
+            if (cooldownUntil <= Date.now()) sem.shrink();
+          }
           const exp = Math.min(cfg.maxBackoffMs, cfg.baseBackoffMs * Math.pow(2, attempt - 1));
           const retryAfter = extractRetryAfterMs(err);
           const delay = network ? cfg.networkWaitsMs[attempt - 1] : Math.max(retryAfter, exp);
@@ -422,12 +433,13 @@ function interleaveByService(entries) {
   return out;
 }
 
-function getServiceLimiter(limiters, service, serviceLimits) {
-  if (!limiters.has(service)) {
+// One limiter per account: accounts of the same site do not wait for each other.
+function getAccountLimiter(limiters, key, service, serviceLimits) {
+  if (!limiters.has(key)) {
     const overrides = (serviceLimits && serviceLimits[service]) || {};
-    limiters.set(service, createServiceLimiter(service, overrides));
+    limiters.set(key, createServiceLimiter(service, overrides));
   }
-  return limiters.get(service);
+  return limiters.get(key);
 }
 
 async function runBoundedPool(entries, concurrency, worker) {
@@ -488,7 +500,6 @@ async function syncAccounts({
   const results = [];
   const totals = { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
   const limiters = new Map();
-  const fileSem = createSemaphore(clampConcurrency(fileConcurrency, DEFAULT_FILE_CONCURRENCY));
   const effectiveConcurrency = clampConcurrency(concurrency, DEFAULT_CONCURRENCY);
 
   for (const [key, entry] of queue) {
@@ -509,7 +520,12 @@ async function syncAccounts({
       });
       return;
     }
-    const limiter = getServiceLimiter(limiters, entry.provider.key, serviceLimits);
+    const limiter = getAccountLimiter(limiters, key, entry.provider.key, serviceLimits);
+    const fileSem = createSemaphore(clampConcurrency(fileConcurrency, DEFAULT_FILE_CONCURRENCY));
+    const width = limiter.config.maxConcurrent;
+    const started = Date.now();
+    const steps = {};
+    const elapsed = () => Math.round((Date.now() - started) / 100) / 10;
     const taintedTabs = new Set();
     const accTotals = { new: 0, changed: 0, skipped: 0, filesVerified: 0, filesPending: 0 };
     let restart = !resume;
@@ -535,8 +551,8 @@ async function syncAccounts({
           send,
           restart,
           label: entry.label || "",
-          limit: 6,
-          parallel: 2,
+          limit: width * 3,
+          parallel: width,
           failures,
           fileLimit: fn => fileSem(fn),
           rateLimit: (fn, op) => limiter.run(fn, op),
@@ -549,6 +565,7 @@ async function syncAccounts({
               fileBytes: r.fileBytes || 0,
               fileTotalBytes: r.fileTotalBytes || 0,
               error: null,
+              seconds: elapsed(),
               ...(r.warning ? { warning: r.warning } : {}),
             });
             progress(entry, r, totals, results);
@@ -559,18 +576,22 @@ async function syncAccounts({
           totals[k] += delta;
           accTotals[k] += delta;
         }
+        for (const [name, seconds] of Object.entries(batch.seconds || {}))
+          steps[name] = Math.round(((steps[name] || 0) + seconds) * 10) / 10;
         lastReport = batch;
         restart = false;
       } while (!lastReport.prepared);
       if (failures.memory) throw Error("Chats prepared. Memory sync failed: " + failures.memory);
       cooldowns?.clear(key);
 
-      results.push({ key, ok: true, totals: accTotals });
+      results.push({ key, ok: true, totals: accTotals, seconds: elapsed(), steps });
       report(key, entry, {
         status: "done",
         done: lastReport.done || lastReport.total || 0,
         total: lastReport.total || 0,
         totals: accTotals,
+        seconds: elapsed(),
+        steps,
         error: null,
       });
     } catch (err) {
@@ -582,13 +603,20 @@ async function syncAccounts({
         status: "error",
         done: lastReport.done || 0,
         total: lastReport.total || 0,
+        seconds: elapsed(),
+        steps,
         error: errorMsg,
       });
     }
   });
 
   const serviceStats = {};
-  for (const [svc, lim] of limiters) serviceStats[svc] = lim.stats();
+  for (const limiter of limiters.values()) {
+    const { rateLimitHits, cooldownUntil } = limiter.stats();
+    const sum = (serviceStats[limiter.service] ??= { rateLimitHits: 0, cooldownUntil: 0 });
+    sum.rateLimitHits += rateLimitHits;
+    sum.cooldownUntil = Math.max(sum.cooldownUntil, cooldownUntil);
+  }
   return { results, totals, serviceStats, concurrency: effectiveConcurrency };
 }
 
@@ -633,7 +661,7 @@ async function syncMemoryAccounts({
       return;
     }
 
-    const limiter = getServiceLimiter(limiters, entry.provider.key, serviceLimits);
+    const limiter = getAccountLimiter(limiters, key, entry.provider.key, serviceLimits);
     const taintedTabs = new Set();
     report(key, entry, {
       status: "running",

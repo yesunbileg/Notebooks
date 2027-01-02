@@ -52,7 +52,8 @@ const PROVIDERS = {
 };
 
 const STATE_KEY = "nbSyncState";
-const CONCURRENCY_KEY = "nbConcurrency";
+// A new key: the old one stored the former default of 4.
+const CONCURRENCY_KEY = "nbParallelAccounts";
 const NBLM_MAX_NOTES = 500;
 const NBLM_MAX_SOURCES = 50;
 

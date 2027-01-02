@@ -240,6 +240,21 @@ async function chatgpt(op, expected, id, envelope) {
         remember(item.id, item.update_time, item.title);
       }
     }
+    // What the archive already lists, handed in as `id` to stop at the unchanged part.
+    const known = new Map((Array.isArray(id) ? id : []).map(k => [k.id, k]));
+    let stopped = false;
+    const time = v => (typeof v === "number" ? v : Date.parse(v));
+    // A page that is verifiably newest-first and wholly imported as it is.
+    const settled = items =>
+      items.length > 0 &&
+      items.every((item, i) => {
+        const prior = known.get(item.id);
+        return (
+          prior?.done === true &&
+          prior.revision === String(item.update_time) &&
+          (i === 0 || time(items[i - 1].update_time) >= time(item.update_time))
+        );
+      });
     for (const archived of [false, true]) {
       let offset = 0,
         total;
@@ -255,6 +270,10 @@ async function chatgpt(op, expected, id, envelope) {
         add(j.items);
         offset += j.items.length;
         check(offset <= total && offset <= 100000 && (offset === total || j.items.length > 0), "list-offset-bound");
+        if (offset < total && settled(j.items)) {
+          stopped = true;
+          break;
+        }
       } while (offset < total);
     }
     let cursor = null;
@@ -295,6 +314,11 @@ async function chatgpt(op, expected, id, envelope) {
       } while (c !== null);
     }
     await validate();
+    if (stopped) {
+      for (const k of known.values()) {
+        if (!ids.has(k.id)) ids.set(k.id, k.revision ? { id: k.id, title: k.title, revision: k.revision } : k.id);
+      }
+    }
     return [...ids.values()];
   }
   if (op === "file") {

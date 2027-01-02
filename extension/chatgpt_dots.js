@@ -142,7 +142,7 @@ async function chatgpt_dots(operation, expected, id, envelope) {
   }
 
   if (operation === "list") {
-    const ids = new Set();
+    const ids = new Map();
     let cursor = null;
     const seenCursors = new Set();
     let done = false;
@@ -155,7 +155,15 @@ async function chatgpt_dots(operation, expected, id, envelope) {
       assert(items !== null, "Unrecognized Dots list");
       for (const item of items) {
         assert(item && typeof item.id === "string" && item.id.length > 0, "Invalid Dot list item");
-        ids.add(item.id);
+        // Without a change time in the list, the Dot is read again every sync.
+        const changed = item.updated_at ?? item.update_time ?? item.last_message_at;
+        const title = item.title ?? item.name;
+        ids.set(
+          item.id,
+          typeof changed === "string" || Number.isFinite(changed)
+            ? { id: item.id, title: typeof title === "string" ? title : "", revision: String(changed) }
+            : item.id,
+        );
       }
       const next = !Array.isArray(page) && typeof page.cursor === "string" && page.cursor ? page.cursor : null;
       if (!next) {
@@ -169,7 +177,7 @@ async function chatgpt_dots(operation, expected, id, envelope) {
     }
     assert(done, "ChatGPT Dots pagination limit exceeded");
     await recheckAccount();
-    return [...ids];
+    return [...ids.values()];
   }
 
   assert(operation === "read" && typeof id === "string" && /^[A-Za-z0-9._:-]+$/.test(id), "Invalid Dot id");
