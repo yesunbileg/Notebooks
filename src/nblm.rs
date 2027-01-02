@@ -22,7 +22,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 const MAX_BODY: u64 = 2 << 30;
 /// RPCs that add something (note, text source, notebook). A lost answer may mean it was
 /// added, so these are repeated only after HTTP 429, which rejects the request.
-const CREATES: [&str; 3] = ["CYK0Xb", "izAoDd", "CCqFvf"];
+const CREATES: [&str; 4] = ["CYK0Xb", "izAoDd", "CCqFvf", "QsNTEd"];
 const RETRY_WAITS: [Duration; 4] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
@@ -137,6 +137,13 @@ pub trait Remote {
     fn notebooks(&mut self) -> Result<Vec<(String, String)>>;
     fn create_notebook(&mut self, title: &str) -> Result<String>;
     fn delete_notebook(&mut self, notebook: &str) -> Result<()>;
+    /// Sources per notebook the account's plan allows, when the server says.
+    fn source_limit(&mut self) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    fn append_source(&mut self, _: &str, _: &str, _: &str, _: &str) -> Result<()> {
+        Err("appending to a source is not supported".into())
+    }
 }
 
 /// What the RotateCookies endpoint did.
@@ -217,6 +224,22 @@ pub fn parse_bootstrap(html: &str, account: &str) -> Result<Tokens> {
         build: token("cfb2h")?,
         session: token("FdrFJe")?,
     })
+}
+
+/// Google also refuses a rate-limited call inside an HTTP 200 answer: a frame without
+/// a payload that carries a `UserDisplayableError`. Such a call was not executed.
+fn is_hidden_limit(text: &str) -> bool {
+    text.contains("UserDisplayableError")
+        && text
+            .lines()
+            .filter(|l| l.starts_with("[["))
+            .filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok())
+            .flatten()
+            .any(|frame| {
+                frame[0] == "wrb.fr"
+                    && frame[2].is_null()
+                    && frame[5].to_string().contains("UserDisplayableError")
+            })
 }
 
 /// Returns the payload of one `wrb.fr` frame. A rejected call is an error, never empty data.
@@ -559,6 +582,11 @@ impl Direct {
                         .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER));
                     limited = status == 429;
                     match self.read(response) {
+                        Ok(text) if is_hidden_limit(&text) => {
+                            limited = true;
+                            let error = format!("{what}: rate limited by NotebookLM (HTTP 200)");
+                            (error.into(), retry_after)
+                        }
                         Ok(text) => return Ok(text),
                         // A failed read of a 2xx answer is a connection lost mid-body.
                         Err(e) if status == 429 || replay && !(300..500).contains(&status) => {
@@ -634,7 +662,15 @@ impl Direct {
             self.jar = saved;
         }
         self.verified_rpc = false;
-        self.bootstrap()
+        let result = self.bootstrap();
+        // The cookies are beyond rotation: mint new ones from the master token.
+        if result.is_err() && session::has_master(&self.account) {
+            let fresh = crate::master_auth::remint(&self.account)?;
+            self.stored = fresh.header();
+            self.jar = fresh;
+            return self.bootstrap();
+        }
+        result
     }
 
     fn fetch_bootstrap_once(&mut self) -> Result<Tokens> {
@@ -860,6 +896,30 @@ impl Remote for Direct {
         Ok(())
     }
 
+    fn source_limit(&mut self) -> Result<Option<usize>> {
+        // GetOrCreateAccount: [0][1] = [_, notebooks, sources, characters, tier].
+        let args = json!([
+            null,
+            [1, null, null, null, null, null, null, null, null, null, [1]]
+        ]);
+        let value = self.rpc("ZwVcOc", args, None)?;
+        Ok(value[0][1][2]
+            .as_u64()
+            .filter(|n| (1..=1000).contains(n))
+            .map(|n| n as usize))
+    }
+
+    fn append_source(
+        &mut self,
+        notebook: &str,
+        source: &str,
+        header: &str,
+        body: &str,
+    ) -> Result<()> {
+        let args = json!([null, [source], null, [null, [header, body]]]);
+        self.rpc("QsNTEd", args, Some(notebook)).map(drop)
+    }
+
     fn notebooks(&mut self) -> Result<Vec<(String, String)>> {
         let raw = self.rpc("wXbhsf", json!([null, 1, null, [2]]), None)?;
         let mut out = Vec::new();
@@ -929,6 +989,32 @@ mod tests {
             "generic"
         ]]);
         format!(")]}}'\n\n123\n{line}\n")
+    }
+
+    #[test]
+    fn a_rate_limit_inside_http_200_is_recognised() {
+        let limit = json!([[[
+            "wrb.fr",
+            "x",
+            null,
+            null,
+            null,
+            [
+                8,
+                null,
+                [["type.googleapis.com/x.UserDisplayableError", []]]
+            ]
+        ]]]);
+        assert!(is_hidden_limit(&format!(")]}}'\n{}", limit[0])));
+        let answer = json!([[
+            "wrb.fr",
+            "x",
+            "[\"UserDisplayableError\"]",
+            null,
+            null,
+            null
+        ]]);
+        assert!(!is_hidden_limit(&answer.to_string()));
     }
 
     #[test]

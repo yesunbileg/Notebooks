@@ -68,7 +68,9 @@ const chatgptList = async known => {
     if (url.pathname === "/api/auth/session") body = { accessToken: "x", account: { id: "acct" }, user: { id: "u" } };
     else if (url.pathname.includes("accounts/check")) body = { accounts: { a: { account: { account_id: "acct", is_deactivated: false } } } };
     else if (url.pathname.includes("sidebar")) body = { items: [], cursor: null };
-    else {
+    else if (url.searchParams.get("is_starred") === "true") {
+      body = { offset: 0, total: 1, items: [{ id: "pinned", title: "p", update_time: all[0].update_time }] };
+    } else {
       const offset = Number(url.searchParams.get("offset"));
       const archived = url.searchParams.get("is_archived") === "true";
       if (!archived) requests.push(offset);
@@ -89,7 +91,8 @@ test("the ChatGPT list stops at the first unchanged page and keeps the rest", as
   assert.deepEqual(full.requests, [0, 100, 200]);
   const short = await chatgptList(known);
   assert.deepEqual(short.requests, [0]);
-  assert.equal(short.listed.length, 250);
+  assert.equal(short.listed.length, 251);
+  assert.ok(short.listed.some(c => c.id === "pinned"), "a pinned chat is listed");
   assert.deepEqual(
     JSON.parse(JSON.stringify(short.listed.map(c => c.id).sort())),
     JSON.parse(JSON.stringify(full.listed.map(c => c.id).sort())),

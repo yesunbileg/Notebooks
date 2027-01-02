@@ -63,6 +63,30 @@ async function gemini(op, expected, id, envelope) {
     }
     return out;
   };
+  // Canvas files: candidate[30] = rows [id, , title, , text, , , , , file name]; the cards
+  // in the answer are candidate[12][*][57] = [[[placeholder], id]].
+  const withCanvas = (answer, candidate) => {
+    const cards = new Map();
+    for (const part of Object.values(candidate?.[12] || {}))
+      for (const card of Array.isArray(part?.[57]) ? part[57] : [])
+        if (typeof card?.[0]?.[0] === "string" && typeof card[1] === "string") cards.set(card[0][0], card[1]);
+    const files = new Map();
+    for (const row of Array.isArray(candidate?.[30]) ? candidate[30] : []) {
+      if (typeof row?.[0] !== "string" || typeof row[4] !== "string" || !row[4]) continue;
+      const name = [row[9], row[2]].find(v => typeof v === "string" && v.trim()) || "canvas.md";
+      const body = row[4].startsWith("```") ? row[4] : "~~~~\n" + row[4] + "\n~~~~";
+      files.set(row[0], "**Canvas: " + name + "**\n" + body);
+    }
+    const used = new Set();
+    let text = answer.replace(/http:\/\/googleusercontent\.com\/immersive_entry_chip\/\d+/g, chip => {
+      const id = cards.get(chip);
+      if (!files.has(id)) return "*(canvas file, not saved)*";
+      used.add(id);
+      return files.get(id);
+    });
+    for (const [id, file] of files) if (!used.has(id)) text += (text ? "\n\n" : "") + file;
+    return text;
+  };
   const checkCursor = v => {
     check(v === null || v === undefined || (typeof v === "string" && v.length > 0));
     return v ?? null;
@@ -196,12 +220,14 @@ async function gemini(op, expected, id, envelope) {
           const candId = typeof candidate[0] === "string" && candidate[0].length > 0 ? candidate[0] : null;
           const fileMeta = extractFileMeta(candidate);
           const empty = candidate.length >= 2 && typeof candidate[0] === "string" && candidate[1] === null;
-          if (empty && !fileMeta.length) {
+          const canvas = Array.isArray(candidate[30]) && candidate[30].length > 0;
+          if (empty && !fileMeta.length && !canvas) {
             emptyAnswers++;
             continue;
           }
-          const answer = empty ? null : candidate?.[1]?.[0];
-          check(answer === undefined || answer === null || typeof answer === "string");
+          const raw = empty ? null : candidate?.[1]?.[0];
+          check(raw === undefined || raw === null || typeof raw === "string");
+          const answer = withCanvas(raw || "", candidate);
           const hasText = typeof answer === "string" && answer.length > 0;
           if (!hasText && !fileMeta.length) continue;
           let aid = ci === 0 ? uid + "/a" : uid + "/a/" + (candId || String(ci));

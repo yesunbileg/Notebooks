@@ -162,6 +162,16 @@ chrome.alarms?.onAlarm?.addListener(alarm => {
   }
 });
 
+// Every hour the accounts with an open tab are synced without a click. A running
+// job simply wins; the next hour tries again.
+const AUTO_SYNC_ALARM = "nb-auto-sync";
+chrome.alarms?.get?.(AUTO_SYNC_ALARM)?.then?.(alarm => {
+  if (!alarm) chrome.alarms.create(AUTO_SYNC_ALARM, { periodInMinutes: 60 });
+});
+chrome.alarms?.onAlarm?.addListener(alarm => {
+  if (alarm?.name === AUTO_SYNC_ALARM) runBackgroundJob({ mode: "sync" }).catch(() => {});
+});
+
 let saveTimer = null,
   dirty = false;
 function broadcast(state) {

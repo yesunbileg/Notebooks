@@ -244,6 +244,33 @@ async function claude_duet(operation, expected, id, envelope) {
   assert(j.uuid === id && Array.isArray(j.chat_messages) && typeof j.name === "string");
   const messages = [];
   const refs = [];
+  // claude.ai writes reports, code and documents with its "artifacts" tool. Each branch
+  // carries its own copy, and a message shows every artifact it changed, as it left it.
+  const artifactsAfter = new Map();
+  const showArtifact = a => {
+    const ticks = (a.content.match(/`{3,}/g) || []).reduce((n, run) => Math.max(n, run.length + 1), 3);
+    const fence = "`".repeat(ticks);
+    const lang =
+      { "text/markdown": "markdown", "text/html": "html", "image/svg+xml": "svg",
+        "application/vnd.ant.mermaid": "mermaid", "application/vnd.ant.react": "jsx" }[a.type] || a.language;
+    return "**Artifact: " + a.title + "**\n" + fence + lang + "\n" + a.content + "\n" + fence;
+  };
+  const applyArtifact = (had, input) => {
+    const next = {
+      title: input.title || had?.title || "Artifact",
+      type: input.type || had?.type || "",
+      language: input.language || had?.language || "",
+      content: had?.content ?? "",
+    };
+    if (input.command !== "update" && typeof input.content === "string") next.content = input.content;
+    else if (typeof input.old_str === "string" && typeof input.new_str === "string") {
+      // An edit whose target is not here is kept as the edit itself, never dropped.
+      next.content = input.old_str && next.content.includes(input.old_str)
+        ? next.content.replace(input.old_str, () => input.new_str)
+        : next.content + "\n[edit] " + input.old_str + " -> " + input.new_str;
+    }
+    return next;
+  };
   for (const m of j.chat_messages) {
     assert(
       !m.truncated &&
@@ -253,13 +280,21 @@ async function claude_duet(operation, expected, id, envelope) {
         Array.isArray(m.attachments),
     );
     const lines = [];
+    const artifacts = new Map(artifactsAfter.get(m.parent_message_uuid));
+    artifactsAfter.set(m.uuid, artifacts);
+    const changed = new Map();
     for (const block of m.content) {
       assert(["text", "thinking", "tool_use", "tool_result"].includes(block.type));
       if (block.type === "text") {
         assert(typeof block.text === "string");
         lines.push(block.text);
+      } else if (block.type === "tool_use" && block.name === "artifacts" && typeof block.input?.id === "string") {
+        const id = block.input.id;
+        artifacts.set(id, applyArtifact(artifacts.get(id), block.input));
+        if (!changed.has(id)) changed.set(id, lines.push("") - 1);
       }
     }
+    for (const [id, at] of changed) lines[at] = showArtifact(artifacts.get(id));
     if (!lines.length && m.text !== undefined && m.text !== null) {
       assert(typeof m.text === "string", "Invalid Claude Duet message text");
       if (m.text) lines.push(m.text);

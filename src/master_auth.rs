@@ -15,10 +15,15 @@ fn helper_paths() -> Result<(PathBuf, PathBuf)> {
     let base = PathBuf::from(home).join(".local/share/notebooks");
     let py = base.join("gpsoauth-venv/bin/python");
     let script = base.join("nblm-master-auth.py");
-    if !py.exists() || !script.exists() {
-        return Err("gpsoauth helper not installed in ~/.local/share/notebooks".into());
+    if py.exists() && script.exists() {
+        return Ok((py, script));
     }
-    Ok((py, script))
+    // A system package ships the script and depends on the distribution's gpsoauth.
+    let system = PathBuf::from("/usr/share/notebooks/nblm-master-auth.py");
+    if system.exists() {
+        return Ok(("python3".into(), system));
+    }
+    Err("gpsoauth helper not installed; run packaging/install.sh".into())
 }
 
 fn call_helper(payload: &Value) -> Result<Value> {

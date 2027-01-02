@@ -30,9 +30,21 @@ pub enum Role {
     Ai,
     Task,
     Execution,
+    /// `text` is the native id of the chat that started this one (a subagent).
+    Parent,
 }
 
 impl Message {
+    pub fn parent(id: &str, at_ms: i64) -> Self {
+        Self {
+            id: "parent".into(),
+            at_ms,
+            role: Role::Parent,
+            text: id.to_owned(),
+            model: None,
+            effort: None,
+        }
+    }
     pub fn execution(id: String, at_ms: i64, text: String) -> Self {
         Self {
             id,
@@ -47,6 +59,7 @@ impl Message {
 impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
+            Role::Parent => "PARENT",
             Role::User => "USER",
             Role::Ai => "AI",
             Role::Task => "TASK",

@@ -49,7 +49,7 @@ const ITEMS: &[Item] = &[
     },
     Item {
         label: "SYNC LOCAL",
-        hint: "codex, opencode, agy",
+        hint: "codex, claude code, opencode, agy",
         action: Action::Cli(&["sync"]),
     },
     Item {

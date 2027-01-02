@@ -4,14 +4,16 @@ use notebooks::nblm::{self, Remote};
 use notebooks::store::Store;
 use notebooks::time::step;
 use notebooks::{
-    browser, build, clean, control, keepalive, menu, probe, publish, session, summ, sync, verify,
-    web,
+    browser, build, clean, control, keepalive, menu, probe, publish, search, session, summ, sync,
+    verify, web,
 };
 use std::env;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: notebooks <menu|setup|sync|build|status|verify|plan|summ|backup|clean>
-       notebooks sync [codex|agy|opencode]
+       notebooks sync [codex|agy|opencode|claude_code]
+       notebooks search <words...>
+       notebooks autosync [install|remove]
        notebooks home [folder]
        notebooks accounts
        notebooks account default <google-account-id>
@@ -70,6 +72,17 @@ fn remote_command(command: &str, account: &str, rest: &[String]) -> Result<ExitC
         ("publish", [] | [_]) => {
             let mut store = Store::open(&config::root()?)?;
             let mut remote = nblm::Direct::connect(account)?;
+            // Free and paid accounts differ; without an answer the chosen plan stands.
+            match remote.source_limit() {
+                Ok(Some(n)) => {
+                    let id = account.to_owned();
+                    Config::update(|c| {
+                        c.accounts.entry(id).or_default().detected_sources = Some(n)
+                    })?;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("Warning: account limits not read: {e}"),
+            }
             let r = publish::run(
                 &mut store,
                 &mut remote,
@@ -208,6 +221,25 @@ fn run() -> Result<ExitCode> {
             }
         }
         ["home", folder] => home_command(Some(folder))?,
+        ["search", first, rest @ ..] => {
+            let query = [&[*first], rest].concat().join(" ");
+            let db = search::open(&config::root()?)?;
+            for hit in search::find(&db, &query, 30)? {
+                let title = hit.title.replace(['\t', '\n'], " ");
+                println!(
+                    "{}\t{}\t{title}\t{}",
+                    hit.service, hit.native_id, hit.snippet
+                );
+            }
+        }
+        ["autosync", "install"] => {
+            keepalive::install_sync_timer(&env::current_exe()?)?;
+            println!("Timer installed: local sources are synced every hour");
+        }
+        ["autosync", "remove"] => {
+            keepalive::remove_sync_timer()?;
+            println!("Timer removed");
+        }
         ["accounts"] => list_accounts()?,
         ["account", action, account] => account_command(action, account, None)?,
         ["account", action, account, value] => account_command(action, account, Some(value))?,

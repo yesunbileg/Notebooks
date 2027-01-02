@@ -127,6 +127,28 @@ CREATE TABLE nb_probe(
 PRAGMA user_version = 7;
 COMMIT;";
 
+// Full-text index kept in step by triggers, and the journal of appends to a source.
+const MIGRATION_8: &str = "BEGIN IMMEDIATE;
+CREATE VIRTUAL TABLE message_fts USING fts5(text, content='message', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER message_fts_insert AFTER INSERT ON message BEGIN
+    INSERT INTO message_fts(rowid,text) VALUES(new.id,new.text);
+END;
+CREATE TRIGGER message_fts_delete AFTER DELETE ON message BEGIN
+    INSERT INTO message_fts(message_fts,rowid,text) VALUES('delete',old.id,old.text);
+END;
+CREATE TRIGGER message_fts_update AFTER UPDATE OF text ON message BEGIN
+    INSERT INTO message_fts(message_fts,rowid,text) VALUES('delete',old.id,old.text);
+    INSERT INTO message_fts(rowid,text) VALUES(new.id,new.text);
+END;
+INSERT INTO message_fts(message_fts) VALUES('rebuild');
+CREATE TABLE nb_append(
+    source  INTEGER PRIMARY KEY REFERENCES nb_source(id),
+    added   TEXT NOT NULL,
+    members TEXT NOT NULL
+);
+PRAGMA user_version = 8;
+COMMIT;";
+
 const SUMM_SKILL: &str = include_str!("summ_skill.md");
 
 const MIGRATION_5: &str = "BEGIN IMMEDIATE;
@@ -238,9 +260,10 @@ impl Store {
                 db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?;
                 version = 1;
             }
-            1..=7 => {}
+            1..=8 => {}
             v => return Err(format!("unknown archive version {v}").into()),
         }
+        let original = version;
         if version == 1 {
             db.execute_batch(
                 "BEGIN IMMEDIATE;
@@ -279,6 +302,14 @@ impl Store {
             // Receipt tables are removed, so keep a copy of the database first.
             store.backup()?;
             store.db.execute_batch(MIGRATION_7)?;
+            version = 7;
+        }
+        if version == 7 {
+            // An older build cannot open schema 8, so the way back is kept.
+            if original == 7 {
+                store.backup()?;
+            }
+            store.db.execute_batch(MIGRATION_8)?;
         }
         Ok(store)
     }
@@ -307,7 +338,9 @@ impl Store {
         for m in &conversation.messages {
             if matches!(
                 m.role,
-                crate::model::Role::Task | crate::model::Role::Execution
+                crate::model::Role::Task
+                    | crate::model::Role::Execution
+                    | crate::model::Role::Parent
             ) {
                 tx.prepare_cached("INSERT INTO activity(conversation_id,native_id,kind,at_ms,detail) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")?.execute(params![key,m.id,m.role.as_str(),m.at_ms,m.text])?;
                 continue;

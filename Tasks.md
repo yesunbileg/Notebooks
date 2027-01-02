@@ -1,8 +1,9 @@
 # Tasks
 
 ## P0: ашиглахад саад болж буй
-- [ ] Source-ийг эрт устгадаг bug засах (`Design.md` §6)
-- [ ] `install.sh`, `PKGBUILD`-д `gpsoauth` venv, helper суулгах
+- [x] Source-ийг эрт устгадаг bug засах (`Design.md` §6)
+- [x] `install.sh`, `PKGBUILD`-д `gpsoauth` venv, helper суулгах
+- [ ] 0.4.0-ийг бодит account дээр шалгах: citation, artifact, canvas, thinking, pinned, Memory, append, limit
 
 ## P1: бодит шалгалт (P0-ийн дараа)
 - [ ] Master Token авч, session шалгах

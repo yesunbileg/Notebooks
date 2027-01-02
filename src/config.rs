@@ -73,6 +73,8 @@ pub struct Account {
     /// Lower caps than the plan's; publication never exceeds the plan.
     pub notes: Option<usize>,
     pub sources: Option<usize>,
+    /// Sources per notebook as the server last reported it.
+    pub detected_sources: Option<usize>,
 }
 
 /// Accounts the extension handles at once unless the app says otherwise.
@@ -179,6 +181,7 @@ impl Config {
                     plan: a["plan"].as_str().map_or(Ok(Plan::Free), Plan::parse)?,
                     notes: limit(&a["notes"])?,
                     sources: limit(&a["sources"])?,
+                    detected_sources: limit(&a["detected_sources"])?,
                 },
             );
         }
@@ -223,6 +226,9 @@ impl Config {
                 }
                 if let Some(n) = a.sources {
                     v["sources"] = json!(n);
+                }
+                if let Some(n) = a.detected_sources {
+                    v["detected_sources"] = json!(n);
                 }
                 (id.clone(), v)
             })
@@ -280,6 +286,8 @@ impl Config {
         if let Some(a) = account.and_then(|id| self.accounts.get(id)) {
             let (notes, sources) = a.plan.limits();
             limits.notes = a.notes.map_or(notes, |n| n.min(notes));
+            // What the server reports wins over the plan picked by hand.
+            let sources = a.detected_sources.unwrap_or(sources);
             limits.sources = a.sources.map_or(sources, |n| n.min(sources));
         }
         if let Some(n) = self.recent_notes {
@@ -350,6 +358,7 @@ mod tests {
                 plan: Plan::Pro,
                 notes: Some(400),
                 sources: None,
+                detected_sources: Some(300),
             },
         );
         assert_eq!(Config::from_json(&config.to_json()).unwrap(), config);

@@ -94,6 +94,9 @@ pub fn parse(raw: &[u8]) -> Result<Option<Conversation>> {
     // A forked subagent starts with a copy of its parent; that belongs to the parent.
     let mut own_from = 0;
     let mut messages: Vec<Message> = Vec::new();
+    // The event log repeats answers; some are recorded nowhere else.
+    let mut mirrors: Vec<Message> = Vec::new();
+    let mut parent = None;
 
     for (number, line) in whole_lines(raw).enumerate() {
         if line.is_empty() {
@@ -121,6 +124,10 @@ pub fn parse(raw: &[u8]) -> Result<Option<Conversation>> {
                     own_from = payload["subagent_history_start_ordinal"]
                         .as_u64()
                         .unwrap_or(0);
+                    parent = payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
+                        .as_str()
+                        .or_else(|| payload["parent_thread_id"].as_str())
+                        .map(str::to_owned);
                 }
                 continue;
             }
@@ -145,6 +152,32 @@ pub fn parse(raw: &[u8]) -> Result<Option<Conversation>> {
                     data.insert("error".into(), Value::Bool(true));
                 }
                 (Role::Task, Value::Object(data).to_string())
+            }
+            Some("event_msg") if payload["type"] == "agent_message" => {
+                let text = payload["message"].as_str().unwrap_or_default();
+                let at = record["timestamp"].as_str().and_then(parse_utc);
+                if let (false, false, Some(at_ms)) = (text.trim().is_empty(), inherited, at) {
+                    let mut mirror = message(Role::Ai, at_ms, text.to_owned());
+                    mirror.model = model.clone();
+                    mirror.effort = effort.clone();
+                    mirrors.push(mirror);
+                }
+                continue;
+            }
+            // Text one agent sent another, as the model saw it.
+            Some("response_item") if payload["type"] == "agent_message" => {
+                let text: String = payload["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect();
+                if text.is_empty() {
+                    continue;
+                }
+                let name = |key| payload[key].as_str().unwrap_or("?");
+                let (author, recipient) = (name("author"), name("recipient"));
+                (Role::Ai, format!("[Agent {author} → {recipient}]\n{text}"))
             }
             Some("response_item")
                 if matches!(
@@ -245,8 +278,26 @@ pub fn parse(raw: &[u8]) -> Result<Option<Conversation>> {
         messages.push(new);
     }
 
+    let said: HashSet<&str> = messages
+        .iter()
+        .filter(|m| m.role == Role::Ai)
+        .map(|m| m.text.trim())
+        .collect();
+    // The event may hold one part of an answer that was stored as several.
+    mirrors.retain(|m| {
+        let text = m.text.trim();
+        !said.contains(text) && !said.iter().any(|answer| answer.contains(text))
+    });
+    if !mirrors.is_empty() {
+        messages.append(&mut mirrors);
+        messages.sort_by_key(|m| m.at_ms);
+    }
+
     if messages.is_empty() {
         return Ok(None);
+    }
+    if let Some(parent) = parent {
+        messages.push(Message::parent(&parent, messages[0].at_ms));
     }
     Ok(Some(conversation(
         id.ok_or("no session_meta id")?,

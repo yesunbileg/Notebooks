@@ -9,8 +9,13 @@ use std::{collections::HashSet, fs, path::Path};
 
 pub fn allowed_kinds(service: &str) -> Option<&'static [&'static str]> {
     match service {
-        "claude" | "claude_duet" | "codex" => Some(&["instructions", "memory"]),
-        "chatgpt" => Some(&["saved_memory", "saved_memory_legacy", "custom_instructions"]),
+        "claude" | "claude_duet" | "claude_code" | "codex" => Some(&["instructions", "memory"]),
+        "chatgpt" => Some(&[
+            "saved_memory",
+            "saved_memory_legacy",
+            "memory_summary",
+            "custom_instructions",
+        ]),
         "chatgpt_dots" => Some(&["dot_instructions"]),
         "chatgpt_codex" => Some(&["codex_instructions"]),
         "gemini" => Some(&["saved_info", "memory", "instructions"]),

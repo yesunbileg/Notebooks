@@ -5,7 +5,7 @@ use crate::model::{Conversation, Result, sha256_hex, title_from};
 use crate::scan::{Cache, Source, parallel};
 use crate::store::{Counts, Store, private_dir};
 use crate::time::step;
-use crate::{agy, codex, memory, opencode};
+use crate::{agy, claude_code, codex, memory, opencode};
 use rusqlite::params;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -589,6 +589,79 @@ fn find_brains(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// Parse errors as text, so the sessions can cross to the writer thread.
+/// `(session id, subagent name)` of a log below `projects/`.
+fn claude_code_ids(path: &Path) -> Option<(String, Option<String>)> {
+    let name = path.file_stem()?.to_str()?.to_owned();
+    let folder = path.parent()?;
+    Some(if folder.file_name()? == "subagents" {
+        (
+            folder.parent()?.file_name()?.to_str()?.to_owned(),
+            Some(name),
+        )
+    } else {
+        (name, None)
+    })
+}
+
+fn read_claude_code(root: &Path, cache: &Cache, out: &Writer) -> Result<()> {
+    let home = dir_from("CLAUDE_CONFIG_DIR", ".claude")?;
+    if !home.is_dir() {
+        return Ok(());
+    }
+    let raw_dir = root.join(".data/raw/claude-code-local");
+    private_dir(&raw_dir)?;
+    let projects = home.join("projects");
+    let mut files = Vec::new();
+    rollout_files(&projects, &mut files)?;
+    files.sort();
+    let roots = [projects];
+    let checked = raw_enabled().then_some(raw_dir.as_path());
+    let (mut stale, mut unchanged) = (Vec::new(), Vec::new());
+    for path in files {
+        let source = Cache::source(path);
+        match cache.thread(&source) {
+            Some(id) if cache.unchanged(&source, checked) => unchanged.push(id.to_owned()),
+            _ if cache.unchanged(&source, checked) => {}
+            _ => stale.push(source),
+        }
+    }
+    let parsed = parallel(&stale, |source| {
+        let snap = snapshot_name(&roots, &source.path);
+        let parsed = fs::read(&source.path)
+            .map_err(Into::into)
+            .and_then(|bytes| {
+                keep_raw(&raw_dir, &snap, &bytes)?;
+                match claude_code_ids(&source.path) {
+                    Some((session, agent)) => {
+                        claude_code::parse(&bytes, &session, agent.as_deref())
+                    }
+                    None => Ok(None),
+                }
+            })
+            .map_err(|e: Box<dyn std::error::Error>| e.to_string());
+        (source.clone(), snap, parsed)
+    });
+    out.save(move |store, report| {
+        for (source, snap, parsed) in parsed {
+            let what = source.path.display().to_string();
+            let thread = match &parsed {
+                Ok(c) => c.as_ref().map(|c| c.id.clone()),
+                Err(_) => None,
+            };
+            if report.save(store, &what, parsed.map_err(Into::into)) {
+                let tx = store.db.transaction()?;
+                Cache::remember(&tx, &source, &snap, thread.as_deref())?;
+                tx.commit()?;
+            }
+        }
+        for id in &unchanged {
+            report.unchanged(store, "claude_code", id);
+        }
+        memory::sync_local(store, "claude_code", "local", &claude_code::memory(&home)?)?;
+        Ok(())
+    })
+}
+
 fn sendable(
     sessions: opencode::Sessions,
 ) -> Vec<(String, std::result::Result<Option<Conversation>, String>)> {
@@ -698,6 +771,7 @@ fn read_and_save(store: &mut Store, report: &mut Report, tools: &[&str]) -> Resu
                     let read = match tool {
                         "codex" => read_codex(root, cache, &out),
                         "agy" => read_agy(root, cache, &out),
+                        "claude_code" => read_claude_code(root, cache, &out),
                         _ => read_opencode(cache, &out),
                     };
                     read.map_err(|e| e.to_string())
@@ -744,7 +818,7 @@ fn backup_is_stale(store: &Store) -> bool {
 }
 
 /// The local tools this command reads.
-pub const LOCAL: [&str; 3] = ["codex", "agy", "opencode"];
+pub const LOCAL: [&str; 4] = ["codex", "agy", "opencode", "claude_code"];
 
 /// Syncs every local tool. Returns the number of failures.
 pub fn run(store: &mut Store) -> Result<usize> {

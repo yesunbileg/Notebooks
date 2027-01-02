@@ -204,6 +204,10 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     }
     let (cid, counts) = store.save_with_id(&conversation)?;
     let tx = store.db.transaction()?;
+    retract_thoughts(&tx, cid, &v["retract"])?;
+    if counts.changed > 0 {
+        retire_garbled(&tx, cid)?;
+    }
     {
         let mut insert_edge = tx.prepare_cached(
             "INSERT OR REPLACE INTO branch_edge(conversation_id,child,parent) VALUES(?,?,?)",
@@ -223,6 +227,75 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     tx.commit()?;
     Ok(json!({"ok":true,"new":counts.new,"changed":counts.changed,"skipped":counts.skipped}))
 }
+/// Model thinking that an older importer stored as an answer moves to `activity`:
+/// nothing is lost, and it leaves the transcript, the search and the next publish.
+fn retract_thoughts(db: &rusqlite::Connection, cid: i64, rows: &Value) -> Result<()> {
+    // Older imports used positional `ch_N` ids, so those are matched by their text.
+    const MATCH: &str = "conversation_id=?1 AND role=?4 AND (native_id=?2 OR (text=?3
+        AND native_id GLOB 'ch_[0-9]*' AND substr(native_id,4) NOT GLOB '*[^0-9]*'))";
+    for row in rows.as_array().into_iter().flatten() {
+        let args = rusqlite::params![
+            cid,
+            field(row, "id")?,
+            field(row, "text")?,
+            Role::Ai.as_str()
+        ];
+        db.prepare_cached(&format!(
+            "INSERT OR IGNORE INTO activity(conversation_id,native_id,kind,at_ms,detail)
+             SELECT conversation_id,native_id,'THOUGHT',at_ms,text FROM message WHERE {MATCH}"
+        ))?
+        .execute(args)?;
+        db.prepare_cached(&format!("DELETE FROM message WHERE {MATCH}"))?
+            .execute(args)?;
+    }
+    Ok(())
+}
+/// Whether an older answer adds nothing to the newer one: it holds raw markers the
+/// importer now resolves, or every line of it is still there, in order.
+fn superseded(old: &str, new: &str) -> bool {
+    let garbled = |s: &str| {
+        s.contains('\u{e200}')
+            || s.contains("googleusercontent.com/immersive_entry_chip/")
+            || s.starts_with("[Gemini attachment]")
+    };
+    let mut rest = new.lines();
+    (garbled(old) && !garbled(new))
+        || old
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| rest.any(|other| other == line))
+}
+
+/// A note shows every revision, so a better reading of the same answer (citations,
+/// artifacts, canvas) must replace the old one instead of standing next to it. The old
+/// text is kept in `activity`.
+fn retire_garbled(db: &rusqlite::Connection, cid: i64) -> Result<()> {
+    let old: Vec<i64> = db
+        .prepare_cached(
+            "SELECT o.id,o.text,n.text FROM message n JOIN message o
+               ON o.conversation_id=n.conversation_id AND o.native_id=n.native_id
+                  AND o.revision<n.revision
+             WHERE n.conversation_id=?1 AND n.role=?2 AND n.revision=(SELECT max(revision)
+               FROM message WHERE conversation_id=n.conversation_id AND native_id=n.native_id)",
+        )?
+        .query_map(rusqlite::params![cid, Role::Ai.as_str()], |r| {
+            let (id, old, new): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(superseded(&old, &new).then_some(id))
+        })?
+        .filter_map(rusqlite::Result::transpose)
+        .collect::<rusqlite::Result<_>>()?;
+    for id in old {
+        db.prepare_cached(
+            "INSERT OR IGNORE INTO activity(conversation_id,native_id,kind,at_ms,detail)
+             SELECT conversation_id,native_id,'SUPERSEDED',at_ms,text FROM message WHERE id=?1",
+        )?
+        .execute([id])?;
+        db.prepare_cached("DELETE FROM message WHERE id=?1")?
+            .execute([id])?;
+    }
+    Ok(())
+}
+
 /// Shape check only: the value goes into one header line.
 fn valid_email(s: &str) -> bool {
     s.len() <= 254

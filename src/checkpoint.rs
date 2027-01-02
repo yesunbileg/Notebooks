@@ -54,6 +54,29 @@ const LISTED: &str = "CREATE TABLE IF NOT EXISTS web_list_full(
     PRIMARY KEY(service,account)
 ) WITHOUT ROWID";
 
+/// Raised when a browser adapter starts keeping something it used to drop or garble,
+/// so chats that did not change at the source are read once more.
+const PARSER: i64 = 2;
+const PARSERS: &str = "CREATE TABLE IF NOT EXISTS web_parser(
+    service TEXT NOT NULL, account TEXT NOT NULL, version INTEGER NOT NULL,
+    PRIMARY KEY(service,account)
+) WITHOUT ROWID";
+
+fn outdated(db: &rusqlite::Connection, service: &str, account: &str) -> Result<bool> {
+    if !matches!(
+        service,
+        "claude" | "claude_duet" | "chatgpt" | "gemini" | "ai_studio"
+    ) {
+        return Ok(false);
+    }
+    db.execute_batch(PARSERS)?;
+    Ok(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM web_parser WHERE service=?1 AND account=?2 AND version>=?3)",
+        params![service, account, PARSER],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
 /// The listed chats, a page at a time, so a list that is newest first can stop where
 /// nothing changed. Empty once a day: a full list finds whatever a short one cannot.
 fn known(
@@ -70,7 +93,7 @@ fn known(
         params![service, account],
         |r| r.get(0),
     )?;
-    if !recent {
+    if !recent || outdated(db, service, account)? {
         return Ok(json!({"ok":true,"items":[],"next":null}));
     }
     let offset = request["offset"].as_i64().unwrap_or(0).max(0);
@@ -128,6 +151,7 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             }
             descriptors.push((cid, serde_json::to_string(&desc)?));
         }
+        let reread = outdated(&s.db, service, account)?;
         let tx = s.db.transaction()?;
         // Reuse only acknowledged items with an explicit provider revision.
         // Many chats vanishing at once usually means a broken list or the wrong account.
@@ -142,7 +166,7 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             while let Some(row) = rows.next()? {
                 listed += 1;
                 missing += usize::from(!seen.contains(row.get_ref(0)?.as_str()?));
-                if row.get(2)? {
+                if !reread && row.get(2)? {
                     previous.insert(row.get::<_, String>(1)?);
                 }
             }
@@ -176,6 +200,12 @@ pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
             tx.execute(
                 "INSERT OR REPLACE INTO web_list_full VALUES(?,?,unixepoch())",
                 params![service, account],
+            )?;
+        }
+        if reread {
+            tx.execute(
+                "INSERT OR REPLACE INTO web_parser VALUES(?,?,?)",
+                params![service, account, PARSER],
             )?;
         }
         tx.commit()?;

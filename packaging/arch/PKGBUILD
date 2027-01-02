@@ -1,6 +1,6 @@
 # Builds the checkout this file is in: `cd packaging/arch && makepkg -si`
 pkgname=notebooks
-pkgver=0.3.2
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Local AI chat archive with NotebookLM publishing (CLI and desktop app)"
 arch=('x86_64')
@@ -8,7 +8,9 @@ url="https://github.com/yesunbileg/Notebooks"
 license=('LicenseRef-unlicensed')
 depends=('gcc-libs' 'fontconfig' 'xdg-utils' 'libsecret' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
 makedepends=('rustup')
-optdepends=('gnome-keyring: Secret Service provider for the Google session'
+optdepends=('python-gpsoauth: Master Token sign-in'
+            'python-requests: Master Token sign-in'
+            'gnome-keyring: Secret Service provider for the Google session'
             'systemd: session keep-alive timer')
 options=('!lto')
 
@@ -25,5 +27,6 @@ package() {
   install -Dm644 packaging/notebooks.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/notebooks.svg"
   install -dm755 "$pkgdir/usr/share/notebooks"
+  install -Dm755 scripts/nblm-master-auth.py "$pkgdir/usr/share/notebooks/nblm-master-auth.py"
   cp -r extension "$pkgdir/usr/share/notebooks/extension"
 }

@@ -140,6 +140,7 @@ async function ai_studio(op, expected, id, envelope) {
   const chunks = Array.isArray(root[13]?.[0]) ? root[13][0] : [];
   const messages = [];
   const occurrences = new Map();
+  const retract = [];
   let prevId = null;
   for (let i = 0; i < chunks.length; i++) {
     const ch = chunks[i];
@@ -168,6 +169,12 @@ async function ai_studio(op, expected, id, envelope) {
     const ordinal = occurrences.get(hex) || 0;
     occurrences.set(hex, ordinal + 1);
     const mid = "ch_" + hex + "_" + ordinal;
+    // Chunk field 19 marks the model's thinking. Older versions imported it as an
+    // answer, so the host is told which rows to withdraw.
+    if (ch[19] === 1 || ch[19] === true) {
+      retract.push({ id: mid, text });
+      continue;
+    }
     const msg = { id: mid, role, at, text };
     if (prevId) msg.parent = prevId;
     if (role === "assistant" && model) msg.model = model;
@@ -185,8 +192,9 @@ async function ai_studio(op, expected, id, envelope) {
     account: key,
     id: id.id,
     title,
-    sourceCount: chunks.length,
+    sourceCount: chunks.length - retract.length,
     messages,
+    ...(retract.length ? { retract } : {}),
     files: 0,
   };
 }

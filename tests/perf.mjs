@@ -71,7 +71,7 @@ test("claude reuses the account check for 5 s but always rechecks after reading"
     },
     fetch: async input => {
       const path = new URL(input.toString(), "https://claude.ai").pathname;
-      let body = { memory: "m" };
+      let body = path.endsWith("/melange/list") ? { data: [] } : { memory: "m" };
       if (path.endsWith("app_start")) {
         boots++;
         body = { account: { uuid: user, memberships: [{ organization: { uuid: org } }] } };

@@ -87,6 +87,7 @@ impl Provider {
             Self::Anthropic => &[("", &["claude", "claude_duet"])],
             Self::Local => &[
                 ("Codex", &["codex"]),
+                ("Claude Code", &["claude_code"]),
                 ("OpenCode", &["opencode"]),
                 ("Agy", &["agy"]),
             ],
@@ -589,7 +590,15 @@ mod tests {
         assert!(anthropic[0].skipped && anthropic[0].chats == 0);
         let local = rows(Provider::Local, &config, &archive);
         let names: Vec<_> = local.iter().map(|r| (r.name.as_str(), r.chats)).collect();
-        assert_eq!(names, [("Codex", 3), ("OpenCode", 0), ("Agy", 0)]);
+        assert_eq!(
+            names,
+            [
+                ("Codex", 3),
+                ("Claude Code", 0),
+                ("OpenCode", 0),
+                ("Agy", 0)
+            ]
+        );
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub struct Forms {
     pub sources: String,
     pub recent: String,
     pub search: String,
+    /// The query the message hits below belong to, so each is looked up once.
+    pub found: (String, Vec<notebooks::search::Hit>),
     pub focus_search: bool,
     /// `(id, title)` from the last "list notebooks".
     pub notebooks: Vec<(String, String)>,

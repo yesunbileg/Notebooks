@@ -11,7 +11,7 @@
 
 ## 3. Эх сурвалж
 - Web: ChatGPT, ChatGPT Dots, Codex web, Claude, Claude Duet, Gemini, AI Studio.
-- Local: Codex, OpenCode, Agy (archived, subagent орно).
+- Local: Codex, Claude Code, OpenCode, Agy (archived, subagent орно; эцэг чаттай нь холбоно).
 
 ## 4. Storage
 - Path-ыг хэрэглэгч сонгоно (default `~/Memory/`).
@@ -29,6 +29,8 @@
 - 500 Note дүүрвэл хамгийн удаан өөрчлөгдөөгүйг нь Source болгоно.
 - 50 Source дүүрч, шинэ Note багтахгүй болбол `Summ of …`.
 - Binary файл, raw data явуулахгүй.
+- Backlog-ийг эхлээд зайтай Source дээр залгаж (`AppendSource`), read-back-аар батална.
+- Source-ийн дээд тоог account-аас автоматаар уншина; mind map-ийг Summ-д оруулахгүй.
 - Note-уудыг зэрэг (default 8) бичиж, 100 тутамд read-back хийнэ.
 - Агуулга нь өөрчлөгдөөгүй, Note нь бүрэн хэвээр чатыг дахин угсрахгүй (`nb_stamp` cache).
 - Publish сүлжээ хүлээх үед archive-ийн writer lock-ийг суллана; web sync зэрэг ажиллана. Хоёр publish зэрэг явахгүй (`publish.lock`).

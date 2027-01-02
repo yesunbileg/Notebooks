@@ -58,6 +58,28 @@ fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
     )?)
 }
 
+/// Adds the link from a subagent session to the session that started it.
+fn link_parent(
+    db: &Connection,
+    table: &str,
+    id: &str,
+    result: Result<Option<Conversation>>,
+) -> Result<Option<Conversation>> {
+    let Some(mut chat) = result? else {
+        return Ok(None);
+    };
+    if has_column(db, table, "parent_id")? {
+        let parent: Option<String> = db
+            .prepare_cached(&format!("SELECT parent_id FROM {table} WHERE id=?"))?
+            .query_row([id], |r| r.get(0))?;
+        if let Some(parent) = parent.filter(|p| !p.is_empty()) {
+            let at_ms = chat.messages[0].at_ms;
+            chat.messages.push(Message::parent(&parent, at_ms));
+        }
+    }
+    Ok(Some(chat))
+}
+
 /// What each session is made of, without parsing it: per table the row count, the newest
 /// `time_updated` and the data size. `None` for a layout that cannot tell an edit apart.
 fn stamps(db: &Connection, session: &str, message: &str, part: &str) -> Result<Option<Stamps>> {
@@ -125,6 +147,7 @@ pub fn read_changed(
                 continue;
             }
             let result = session_v2(&snapshot, &id, title, parts);
+            let result = link_parent(&snapshot, "session_v2", &id, result);
             out.push((id, result));
         }
     }
@@ -134,6 +157,7 @@ pub fn read_changed(
         for (id, title) in session_rows(&snapshot, "session")? {
             if !migrated.contains(&id) && wanted(&id, stamp_of(&stamps, &id)) {
                 let result = session_v1(&snapshot, &id, title);
+                let result = link_parent(&snapshot, "session", &id, result);
                 out.push((id, result));
             }
         }

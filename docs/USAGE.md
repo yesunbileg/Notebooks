@@ -2,7 +2,7 @@
 
 Archive your AI conversations and memory locally, and prepare them for NotebookLM using a Rust CLI and Brave extension.
 
-- Import local Codex, OpenCode and Antigravity CLI sessions.
+- Import local Codex, Claude Code, OpenCode and Antigravity CLI sessions.
 - Import chats through seven web service adapters across multiple browser accounts.
 - Archive supported AI memory and attachments with hash-checked file storage.
 - Resume interrupted imports with account-specific checkpoints.
@@ -60,6 +60,22 @@ separate private window and close it before enabling the timer.
 - `NOTEBOOKS_PARALLEL=<n>` sets how many notes are written at once (default 8, 1–16). A 429 pauses all of them.
 - `NOTEBOOKS_RECENT_NOTES=<n>` sets how many of the newest chats are always notes (default 100); `all` never packs a backlog.
 - NotebookLM requests are retried after HTTP 429, and reads and updates also after 5xx or a lost connection.
+
+## Search, automatic sync and upgrading to 0.4.0
+
+```bash
+notebooks search өнөөдөр миграц     # every word, in any message or title
+notebooks autosync install          # local sources every hour (systemd --user)
+notebooks autosync remove
+```
+
+- The desktop search box also looks inside messages.
+- The extension syncs accounts with an open tab every hour.
+- 0.4.0 upgrades the archive to schema 8 on first open. An older build refuses it, so copy
+  `.data/archive.sqlite` first if you may go back.
+- The first web sync after the upgrade reads every ChatGPT, Claude, Gemini and AI Studio
+  chat once more, so citations, artifacts, canvas files and thinking are corrected.
+- Reload the extension after installing.
 
 ## Benchmark
 

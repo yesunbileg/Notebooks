@@ -214,13 +214,43 @@ async function chatgpt(op, expected, id, envelope) {
       if (typeof ci[k] === "string" && ci[k].trim()) ciLines.push(label + ": " + ci[k]);
     }
     const ciText = ciLines.length ? "Enabled: " + String(Boolean(ci.enabled)) + "\n" + ciLines.join("\n\n") : "";
+    // The "memory summary" of the settings page arrives as server-sent events. It is
+    // an extra: without it the key is left out, so the stored copy is not replaced.
+    let summaryText = "";
+    try {
+      const r = await fetch("/backend-api/memories/about_you/summary/stream?source=personalization-setting", {
+        method: "POST",
+        headers: { ...headers, accept: "text/event-stream" },
+        redirect: "error",
+        cache: "no-store",
+        signal: AbortSignal.timeout(120000),
+      });
+      const single = [];
+      let done = null;
+      for (const event of r.ok ? (await r.text()).split(/\r?\n\r?\n/) : []) {
+        const name = /^event:\s*(.+)$/m.exec(event)?.[1]?.trim();
+        const data = event.split(/\r?\n/).filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart());
+        if (name !== "done" && name !== "section") continue;
+        const json = JSON.parse(data.join("\n"));
+        if (name === "done" && Array.isArray(json.sections)) done = json.sections;
+        else if (json.section) single.push(json.section);
+      }
+      summaryText = (done ?? single)
+        .filter(s => typeof s?.title === "string" && typeof s.description === "string" && s.description.trim())
+        .map(s => "## " + s.title + "\n\n" + s.description)
+        .join("\n\n");
+    } catch {}
     await validate();
     return {
       op: "memory",
       version: 1,
       service: "chatgpt",
       account: key,
-      entries: { saved_memory: savedText, custom_instructions: ciText },
+      entries: {
+        saved_memory: savedText,
+        custom_instructions: ciText,
+        ...(summaryText ? { memory_summary: summaryText } : {}),
+      },
     };
   }
   if (op === "list") {
@@ -275,6 +305,16 @@ async function chatgpt(op, expected, id, envelope) {
           break;
         }
       } while (offset < total);
+    }
+    // Pinned ("starred") chats are listed only when asked for. The short list is
+    // always read whole.
+    for (let offset = 0, more = true; more; ) {
+      const j = await get(
+        "/backend-api/conversations?offset=" + offset + "&limit=100&order=updated&is_archived=false&is_starred=true",
+      );
+      add(j.items);
+      offset += j.items.length;
+      more = j.items.length > 0 && Number.isSafeInteger(j.total) && offset < j.total && offset <= 100000;
     }
     let cursor = null;
     const cursors = new Set(),
@@ -380,6 +420,46 @@ async function chatgpt(op, expected, id, envelope) {
   check(op === "read" && validId(id), "read-op");
   const detail = await get("/backend-api/conversation/" + id);
   check(detail.conversation_id === id && detail.mapping && typeof detail.title === "string", "read-detail-shape:" + id);
+  // ChatGPT marks citations, names and links in its text as
+  // U+E200 type U+E202 argument ... U+E201; metadata.content_references holds the
+  // addresses behind each marker.
+  const isUrl = u => typeof u === "string" && /^https?:\/\/[^<>\s]+$/i.test(u);
+  const link = (label, url) =>
+    "[" + String(label || url.split("/")[2]).replace(/[[\]]/g, "") + "](<" + url + ">)";
+  const readable = (text, references) => {
+    const known = new Map(),
+      footnotes = new Map();
+    for (const ref of Array.isArray(references) ? references : []) {
+      const found = new Map();
+      for (const item of [ref, ...[ref?.items, ref?.sources, ref?.fallback_items].flatMap(v => (Array.isArray(v) ? v : []))])
+        if (isUrl(item?.url)) found.set(item.url, item.attribution || item.title);
+      if (ref?.type === "sources_footnote") {
+        for (const [url, label] of found) footnotes.set(url, label);
+      } else if (ref?.matched_text?.includes("\uE200") && found.size) {
+        known.set(ref.matched_text, [...found].map(([url, label]) => link(label, url)).join(", "));
+      }
+    }
+    let out = text.replace(
+      /\uE200([^\uE200-\uE202]*)((?:\uE202[^\uE200-\uE202]*)*)\uE201/g,
+      (marker, kind, rest) => {
+        if (known.has(marker)) return known.get(marker);
+        const args = rest.split("\uE202").slice(1);
+        if (kind === "entity") {
+          try {
+            const name = JSON.parse(args[0])[1];
+            if (typeof name === "string") return name;
+          } catch {}
+        }
+        if (kind === "url" && isUrl(args[1])) return link(args[0], args[1]);
+        // Only internal result numbers are left in these.
+        if (["cite", "filecite", "i", "navlist", "image_group"].includes(kind)) return "";
+        return args.join(" ");
+      },
+    );
+    if (footnotes.size)
+      out += "\n\nSources:\n" + [...footnotes].map(([url, label]) => "- " + link(label, url)).join("\n");
+    return out;
+  };
   const messages = [],
     refs = [];
   let rawMsgNodes = 0;
@@ -443,7 +523,7 @@ async function chatgpt(op, expected, id, envelope) {
       );
       refs.push({ id: f.id, cid: id, mid: m.id, name: f.name, size: f.size, at });
     }
-    const text = parts.join("\n");
+    const text = readable(parts.join("\n"), m.metadata?.content_references);
     if (text.length || a.length)
       messages.push({
         id: m.id,

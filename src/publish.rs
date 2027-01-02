@@ -125,7 +125,10 @@ fn without_markers(s: &str, drop_rules: bool) -> String {
         let rest = if rest == line {
             let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
             if digits.len() < line.len() {
-                digits.strip_prefix('.').or_else(|| digits.strip_prefix(')')).unwrap_or(line)
+                digits
+                    .strip_prefix('.')
+                    .or_else(|| digits.strip_prefix(')'))
+                    .unwrap_or(line)
             } else {
                 line
             }
@@ -318,6 +321,36 @@ fn deliver(
         out[i] = check_source(remote, notebook, &id, texts[i].1, states.get(&id).copied())?;
     }
     Ok(out)
+}
+
+/// A mind map is kept by NotebookLM as a note holding a JSON tree.
+fn is_mind_map(content: &str) -> bool {
+    content.trim_start().starts_with('{')
+        && (content.contains("\"children\":") || content.contains("\"nodes\":"))
+}
+
+/// Letters and digits only, as `looks_whole` compares.
+fn letters(s: &str) -> String {
+    without_markers(s, true)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Whether `read` is the source after `added` was appended to `full`. `same_source`
+/// tolerates a few percent, which a small append fits into, so every appended note
+/// must also be found at its start, middle and end.
+fn holds_append(full: &str, added: &str, read: &str) -> bool {
+    let have = letters(read);
+    same_source(full, read)
+        && added.split("=== NOTE: ").all(|note| {
+            let want: Vec<char> = letters(note).chars().collect();
+            let last = want.len().saturating_sub(40);
+            [0, want.len() / 2, last].iter().all(|&at| {
+                let piece: String = want.iter().skip(at).take(40).collect();
+                have.contains(&piece)
+            })
+        })
 }
 
 fn differs(title: &str) -> String {
@@ -847,6 +880,7 @@ impl<R: Remote> Publisher<'_, R> {
         if chats.is_empty() {
             return Ok(());
         }
+        self.append_backlog(&mut chats)?;
         let reserve = (self.limits.sources / 10).max(1);
         let mut used = self.remote.notebook(&self.notebook)?.sources.len();
         let mut queue = chats.as_slice();
@@ -859,6 +893,110 @@ impl<R: Remote> Publisher<'_, R> {
             used += 1;
         }
         self.finish_backlog(&jobs)
+    }
+
+    /// Fills the sources already there before a new slot is taken.
+    fn append_backlog(&mut self, chats: &mut Vec<i64>) -> Result<()> {
+        while !chats.is_empty() {
+            let sources: Vec<(i64, String)> = self
+                .store
+                .db
+                .prepare(
+                    "SELECT id,body FROM nb_source
+                     WHERE notebook=? AND state='done' AND remote_id IS NOT NULL",
+                )?
+                .query_map([&self.notebook], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let emptiest = sources
+                .iter()
+                .map(|(id, body)| (body.split_whitespace().count(), *id))
+                .min();
+            let Some((words, source)) = emptiest else {
+                return Ok(());
+            };
+            let room = Limits {
+                source_words: self.limits.source_words.saturating_sub(words),
+                ..self.limits
+            };
+            if room.source_words < self.limits.source_words / 10 {
+                return Ok(());
+            }
+            let Some(batch) = next_batch(self.store, &mut chats.as_slice(), room)? else {
+                return Ok(());
+            };
+            self.store.db.execute(
+                "INSERT OR REPLACE INTO nb_append VALUES(?,?,?)",
+                params![source, batch.body, serde_json::to_string(&batch.members)?],
+            )?;
+            if !self.finish_append(source)? {
+                return Ok(());
+            }
+            let sent: HashSet<&str> = batch.members.iter().map(|m| m.0.as_str()).collect();
+            chats.retain(|cid| !sent.contains(format!("chat:{cid}").as_str()));
+        }
+        Ok(())
+    }
+
+    /// Runs a journaled append to its end; safe to repeat, and never appends twice
+    /// because the source is read first. `false` leaves the source and the chats as
+    /// they were, so the chats take a new source or notes instead.
+    fn finish_append(&mut self, source: i64) -> Result<bool> {
+        let (remote, title, body, added, members): (String, String, String, String, String) =
+            self.store.db.query_row(
+                "SELECT s.remote_id,s.title,s.body,a.added,a.members
+                 FROM nb_append a JOIN nb_source s ON s.id=a.source WHERE s.id=?",
+                [source],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        let full = format!("{}\n\n{added}", body.trim_end());
+        let forget = |db: &rusqlite::Connection| {
+            db.execute("DELETE FROM nb_append WHERE source=?", [source])
+        };
+        let sources = self.remote.notebook(&self.notebook)?.sources;
+        if !sources.iter().any(|(id, _)| *id == remote) {
+            forget(&self.store.db)?;
+            return Ok(false);
+        }
+        let mut read = self.remote.source_text(&self.notebook, &remote)?;
+        if !holds_append(&full, &added, &read) {
+            if !same_source(&body, &read) {
+                forget(&self.store.db)?;
+                return Ok(false);
+            }
+            let sent = self
+                .remote
+                .append_source(&self.notebook, &remote, &title, &added);
+            for attempt in 0..5 {
+                if attempt > 0 && !cfg!(test) {
+                    std::thread::sleep(Duration::from_secs(attempt * 2));
+                }
+                read = self.remote.source_text(&self.notebook, &remote)?;
+                if holds_append(&full, &added, &read) || sent.is_err() {
+                    break;
+                }
+            }
+            if !holds_append(&full, &added, &read) {
+                if sent.is_err() && same_source(&body, &read) {
+                    forget(&self.store.db)?;
+                    return Ok(false);
+                }
+                return Err(format!(
+                    "\"{title}\" does not read back after an append; run publish again later"
+                )
+                .into());
+            }
+        }
+        let tx = self.store.db.transaction()?;
+        for (key, items, part) in serde_json::from_str::<Vec<Packed>>(&members)? {
+            seal(&tx, &key, &items, part)?;
+        }
+        tx.execute(
+            "UPDATE nb_source SET body=?, sha=? WHERE id=?",
+            params![full, sha256_hex(full.as_bytes()), source],
+        )?;
+        forget(&tx)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Sends every journaled backlog source, then verifies them; safe to repeat. One that
@@ -1036,7 +1174,10 @@ impl<R: Remote> Publisher<'_, R> {
             .collect::<rusqlite::Result<_>>()?;
         let mut notes = self.remote.notes(&old)?.live;
         notes.sort_by(|a, b| a.id.cmp(&b.id));
-        for note in notes.iter().filter(|n| !memory.contains(&n.id)) {
+        for note in notes
+            .iter()
+            .filter(|n| !memory.contains(&n.id) && !is_mind_map(&n.content))
+        {
             all.push_str(&format!("\nNOTE {}\n{}", note.title, note.content));
         }
         let summary = summ::extract(&all);
@@ -1102,6 +1243,17 @@ impl<R: Remote> Publisher<'_, R> {
         }
         self.refresh()?;
         self.recover()?;
+        let appends: Vec<i64> = self
+            .store
+            .db
+            .prepare(
+                "SELECT s.id FROM nb_append a JOIN nb_source s ON s.id=a.source WHERE s.notebook=?",
+            )?
+            .query_map([&self.notebook], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for source in appends {
+            self.finish_append(source)?;
+        }
         if self.limits.recent_notes == usize::MAX {
             // Packing was turned off: forget backlog sources that never completed.
             self.store.db.execute(
@@ -1158,7 +1310,8 @@ impl<R: Remote> Publisher<'_, R> {
                 (SELECT count(*) FROM file_link WHERE cid=c.id),
                 (SELECT group_concat(json_array(child,parent)) FROM branch_edge WHERE conversation_id=c.id),
                 (SELECT part FROM nb_sealed_part WHERE key=?2),
-                (SELECT count(*) FROM nb_sealed WHERE key=?2)),
+                (SELECT count(*) FROM nb_sealed WHERE key=?2),
+                (SELECT detail FROM activity WHERE conversation_id=c.id AND kind='PARENT')),
               EXISTS(SELECT 1 FROM web_sync_run r JOIN web_sync_item i ON i.run=r.id
                 WHERE r.service=c.service AND r.account=c.account AND i.cid=c.native_id AND i.done=0)
              FROM conversation c WHERE c.id=?1",

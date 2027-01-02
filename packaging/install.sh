@@ -12,7 +12,8 @@ icons="$data/icons/hicolor/scalable/apps"
 
 if [ "${1:-}" = "--remove" ]; then
     rm -f "$bin/notebooks" "$bin/notebooks-gui" "$apps/notebooks.desktop" "$icons/notebooks.svg"
-    rm -rf "$data/notebooks/extension"
+    rm -rf "$data/notebooks/extension" "$HOME/.local/share/notebooks/gpsoauth-venv"
+    rm -f "$HOME/.local/share/notebooks/nblm-master-auth.py"
     echo "Removed. Your archive and ~/.config/notebooks were not touched."
     exit 0
 fi
@@ -35,6 +36,17 @@ mkdir -p "$data/notebooks"
 cp -r extension "$data/notebooks/extension"
 
 "$bin/notebooks" extension install
+
+# Master Token sign-in: a private Python environment for the gpsoauth helper.
+install -Dm755 scripts/nblm-master-auth.py "$HOME/.local/share/notebooks/nblm-master-auth.py"
+venv="$HOME/.local/share/notebooks/gpsoauth-venv"
+if command -v python3 >/dev/null; then
+    { [ -x "$venv/bin/python" ] || python3 -m venv "$venv"; } &&
+        "$venv/bin/python" -m pip install --quiet --upgrade gpsoauth requests ||
+        echo "Warning: gpsoauth not installed; Master Token sign-in is unavailable"
+else
+    echo "Warning: python3 missing; Master Token sign-in is unavailable"
+fi
 
 command -v secret-tool >/dev/null ||
     echo "Warning: secret-tool missing, sessions cannot be saved: sudo pacman -S libsecret gnome-keyring"

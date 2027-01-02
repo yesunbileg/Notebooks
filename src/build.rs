@@ -90,6 +90,20 @@ pub fn render(
         )
         .optional()?
         .unwrap_or_default();
+    // The chat that started this one, when it is a subagent.
+    let parent: String = tx
+        .prepare_cached(
+            "SELECT a.detail, coalesce((SELECT p.title FROM conversation p
+                 WHERE p.service=c.service AND p.account=c.account AND p.native_id=a.detail),'')
+             FROM activity a JOIN conversation c ON c.id=a.conversation_id
+             WHERE a.conversation_id=?1 AND a.kind='PARENT'",
+        )?
+        .query_row([key], |r| {
+            let (id, title): (String, String) = (r.get(0)?, r.get(1)?);
+            Ok(format!("Parent chat: {title} [{id}]\n"))
+        })
+        .optional()?
+        .unwrap_or_default();
     let header = |number: i64| {
         let suffix = if number > 1 {
             format!(" (Part {number})")
@@ -98,7 +112,7 @@ pub fn render(
         };
         // Unknown values stay empty: nothing is guessed.
         format!(
-            "{RULE}\nCONVERSATION: {title}{suffix}\nConversation ID: {native_id}\nProvider: {service}\n\
+            "{RULE}\nCONVERSATION: {title}{suffix}\nConversation ID: {native_id}\n{parent}Provider: {service}\n\
          Service: {service}\nGmail: {email}\nAccount ID: {account}\nStarted: {}\nLast message: {}\n\
          Timezone: Asia/Ulaanbaatar\nFiles:\n{listing}{RULE}\n",
             stamp(started),

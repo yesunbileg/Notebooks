@@ -35,6 +35,10 @@ struct Fake {
     /// Checks at every note creation that an import could write to this archive.
     import_root: Option<std::path::PathBuf>,
     source_reads: usize,
+    /// `AppendSource` is refused, or the connection drops right after it applied.
+    refuse_appends: bool,
+    drop_after_append: bool,
+    appends: usize,
 }
 
 impl Fake {
@@ -224,6 +228,20 @@ impl Remote for Fake {
         book.sources.push((id.clone(), title.into(), stored));
         self.done()?;
         Ok(id)
+    }
+    fn append_source(&mut self, nb: &str, source: &str, _: &str, body: &str) -> Result<()> {
+        if self.refuse_appends {
+            return Err("refused".into());
+        }
+        let book = self.book(nb)?;
+        let found = book.sources.iter_mut().find(|s| s.0 == source);
+        found.ok_or("no source")?.2 += &format!("\n{body}");
+        self.appends += 1;
+        if self.drop_after_append {
+            self.offline = true;
+            return Err("connection dropped".into());
+        }
+        self.done()
     }
     fn source_text(&mut self, nb: &str, source: &str) -> Result<String> {
         self.source_reads += 1;
@@ -918,4 +936,70 @@ fn imports_are_not_locked_out_while_publishing() {
             .created,
         1
     );
+}
+
+/// Five chats are packed, then two older ones arrive: a backlog for a second run.
+fn second_backlog(name: &str) -> (Sandbox, Store, Fake, usize) {
+    let (sandbox, mut store) = Sandbox::new(name);
+    let mut fake = Fake::new(20, 10);
+    five_chats(&mut store);
+    let mut roomy = packing(2);
+    roomy.source_words = 400;
+    publish(&mut store, &mut fake, roomy).unwrap();
+    let sources = fake.books["nb"].sources.len();
+    for id in ["x", "y"] {
+        chat(&mut store, id, &[&format!("unique-{id}")], 10);
+    }
+    (sandbox, store, fake, sources)
+}
+
+fn appending() -> Limits {
+    let mut limits = packing(2);
+    limits.source_words = 400;
+    limits
+}
+
+#[test]
+fn a_later_backlog_is_appended_without_a_new_source() {
+    let (_box, mut store, mut fake, sources) = second_backlog("append");
+    publish(&mut store, &mut fake, appending()).unwrap();
+    assert_eq!((fake.appends, fake.books["nb"].sources.len()), (1, sources));
+    for id in ["a", "x", "y"] {
+        assert_eq!(
+            fake.everything().matches(&format!("unique-{id}")).count(),
+            1
+        );
+    }
+    let before = fake.mutations;
+    publish(&mut store, &mut fake, appending()).unwrap();
+    assert_eq!((fake.mutations, fake.appends), (before, 1));
+}
+
+#[test]
+fn an_interrupted_append_is_finished_once_and_a_refused_one_loses_nothing() {
+    let (_box, mut store, mut fake, sources) = second_backlog("append-crash");
+    fake.drop_after_append = true;
+    assert!(publish(&mut store, &mut fake, appending()).is_err());
+    (fake.drop_after_append, fake.offline) = (false, false);
+    publish(&mut store, &mut fake, appending()).unwrap();
+    assert_eq!((fake.appends, fake.books["nb"].sources.len()), (1, sources));
+    assert_eq!(fake.everything().matches("unique-x").count(), 1);
+
+    let (_box, mut store, mut fake, _) = second_backlog("append-refused");
+    fake.refuse_appends = true;
+    publish(&mut store, &mut fake, appending()).unwrap();
+    assert_eq!(fake.appends, 0);
+    for id in ["x", "y"] {
+        assert_eq!(
+            fake.everything().matches(&format!("unique-{id}")).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_mind_map_is_recognised() {
+    assert!(is_mind_map(r#"{"name":"m","children":[]}"#));
+    assert!(is_mind_map(r#" {"nodes":[]}"#));
+    assert!(!is_mind_map("My \"children\": Alice"));
 }

@@ -176,8 +176,14 @@ fn exec_quote(path: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Installs and starts a `systemd --user` timer that runs `<cli> keepalive`.
-pub fn install_timer(cli: &std::path::Path) -> Result<()> {
+/// Installs and starts a `systemd --user` timer that runs `<cli> <command>`.
+fn install_units(
+    unit: &str,
+    description: &str,
+    cli: &std::path::Path,
+    command: &str,
+    schedule: &str,
+) -> Result<()> {
     let cli = cli
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
@@ -185,37 +191,37 @@ pub fn install_timer(cli: &std::path::Path) -> Result<()> {
     let dir = unit_dir()?;
     std::fs::create_dir_all(&dir)?;
     write_atomic(
-        &dir.join(format!("{UNIT}.service")),
+        &dir.join(format!("{unit}.service")),
         format!(
-            "[Unit]\nDescription=Refresh the saved NotebookLM session\n\n\
-             [Service]\nType=oneshot\nExecStart={} keepalive\n",
+            "[Unit]\nDescription={description}\n\n\
+             [Service]\nType=oneshot\nExecStart={} {command}\n",
             exec_quote(cli)
         )
         .as_bytes(),
     )?;
     write_atomic(
-        &dir.join(format!("{UNIT}.timer")),
+        &dir.join(format!("{unit}.timer")),
         format!(
-            "[Unit]\nDescription=Refresh the saved NotebookLM session\n\n\
-             [Timer]\nOnActiveSec=1min\nOnUnitActiveSec={INTERVAL_MINUTES}min\nAccuracySec=15s\n\n\
+            "[Unit]\nDescription={description}\n\n\
+             [Timer]\n{schedule}\n\n\
              [Install]\nWantedBy=timers.target\n"
         )
         .as_bytes(),
     )?;
     let enabled = systemctl(&["daemon-reload"])
-        .and_then(|()| systemctl(&["enable", "--now", &format!("{UNIT}.timer")]));
+        .and_then(|()| systemctl(&["enable", "--now", &format!("{unit}.timer")]));
     // A timer that never started must not be shown as installed.
     if enabled.is_err() {
-        let _ = remove_timer();
+        let _ = remove_units(unit);
     }
     enabled
 }
 
-pub fn remove_timer() -> Result<()> {
+fn remove_units(unit: &str) -> Result<()> {
     let dir = unit_dir()?;
     // Absent or already stopped units are fine; the files are what make it return.
-    let _ = systemctl(&["disable", "--now", &format!("{UNIT}.timer")]);
-    for name in [format!("{UNIT}.timer"), format!("{UNIT}.service")] {
+    let _ = systemctl(&["disable", "--now", &format!("{unit}.timer")]);
+    for name in [format!("{unit}.timer"), format!("{unit}.service")] {
         match std::fs::remove_file(dir.join(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
@@ -223,6 +229,38 @@ pub fn remove_timer() -> Result<()> {
     }
     let _ = systemctl(&["daemon-reload"]);
     Ok(())
+}
+
+/// Refreshes the saved sessions every few minutes.
+pub fn install_timer(cli: &std::path::Path) -> Result<()> {
+    install_units(
+        UNIT,
+        "Refresh the saved NotebookLM session",
+        cli,
+        "keepalive",
+        &format!("OnActiveSec=1min\nOnUnitActiveSec={INTERVAL_MINUTES}min\nAccuracySec=15s"),
+    )
+}
+
+pub fn remove_timer() -> Result<()> {
+    remove_units(UNIT)
+}
+
+const SYNC_UNIT: &str = "notebooks-sync";
+
+/// Imports the local tools every hour; a missed run happens at the next start.
+pub fn install_sync_timer(cli: &std::path::Path) -> Result<()> {
+    install_units(
+        SYNC_UNIT,
+        "Sync local AI chats into Notebooks",
+        cli,
+        "sync",
+        "OnCalendar=hourly\nPersistent=true\nRandomizedDelaySec=5min",
+    )
+}
+
+pub fn remove_sync_timer() -> Result<()> {
+    remove_units(SYNC_UNIT)
 }
 
 #[cfg(test)]
