@@ -139,7 +139,7 @@ pub fn check_receipts(root: &Path, v: &Value) -> Result<Value> {
     let account = field(v, "account")?;
     let chat_id = field(v, "id")?;
     let refs = v["refs"].as_array().ok_or("missing refs")?;
-    let store = Store::open_writer(root)?;
+    let store = Store::open(root)?;
     let cid: Option<i64> = store
         .db
         .query_row(
@@ -235,12 +235,7 @@ pub fn save(root: &Path, v: &Value) -> Result<Value> {
     if field(v, "sha")? != sha || v["size"].as_u64() != Some(bytes.len() as u64) {
         return Err("invalid bytes".into());
     }
-    publish(
-        &mut Store::open_writer(root)?,
-        v,
-        &sha,
-        FileSource::Bytes(&bytes),
-    )
+    publish(&mut Store::open(root)?, v, &sha, FileSource::Bytes(&bytes))
 }
 
 fn staging_path(root: &Path, v: &Value, ranged: bool, digest: &str) -> Result<std::path::PathBuf> {
@@ -274,7 +269,7 @@ fn staging_path(root: &Path, v: &Value, ranged: bool, digest: &str) -> Result<st
 /// Resume only a still-live browser transfer. The caller reuses the same signed
 /// URL and checks the same representation tag on every subsequent range.
 pub fn range_position(root: &Path, v: &Value) -> Result<Value> {
-    let store = Store::open_writer(root)?;
+    let store = Store::open(root)?;
     reference(&store.db, v)?;
     let size = v["size"].as_u64().ok_or("file size")?;
     let path = staging_path(root, v, true, "")?;
@@ -320,7 +315,7 @@ pub fn save_chunk(root: &Path, v: &Value) -> Result<Value> {
     let name = field(v, "name")?;
     let at = v["at"].as_i64().ok_or("file date")?;
     leaf(name, &digest[..12], at)?;
-    let mut store = Store::open_writer(root)?;
+    let mut store = Store::open(root)?;
     reference(&store.db, v)?;
     let path = staging_path(root, v, ranged, digest)?;
     if offset == 0 {

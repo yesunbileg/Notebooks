@@ -38,8 +38,11 @@ fn open(root: &Path) -> Option<Connection> {
 }
 
 fn locked(root: &Path) -> bool {
-    std::fs::File::open(root.join(".data/lock"))
-        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    // A publication releases the writer lock while it talks to NotebookLM.
+    ["lock", "publish.lock"].iter().any(|name| {
+        std::fs::File::open(root.join(".data").join(name))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    })
 }
 
 pub fn overview(root: &Path) -> Overview {

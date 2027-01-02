@@ -1,7 +1,7 @@
 //! The archive: one writer, append-only message revisions.
 
 use crate::model::{Conversation, Result, sha256_hex};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -53,8 +53,12 @@ pub struct Counts {
 pub struct Store {
     pub db: Connection,
     pub root: PathBuf,
-    _lock: File,
+    /// `None` while a long publication has handed the writer lock to others.
+    lock: Option<File>,
 }
+
+/// How long a command waits for another writer before giving up.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn private_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
@@ -209,33 +213,22 @@ impl Store {
         }
     }
 
+    /// Opens the archive as its only writer, waiting for another one to finish.
+    /// Damage is not looked for here, which would read the whole database on every
+    /// command and native-host message: `notebooks verify` runs the full check.
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_with_options(root, true)
-    }
-
-    /// Single-writer queue open for native host calls: waits for the exclusive lock
-    /// instead of failing on parallel host invocations, and skips per-frame quick_check.
-    pub fn open_writer(root: &Path) -> Result<Self> {
-        Self::open_with_options(root, false)
-    }
-
-    fn open_with_options(root: &Path, check_integrity: bool) -> Result<Self> {
         let path = root.join(".data/archive.sqlite");
         if !path.exists() {
             return Err("archive not found, run `notebooks setup` first".into());
         }
-        let lock =
-            Self::acquire_lock_wait(&root.join(".data/lock"), std::time::Duration::from_secs(30))?;
-        let db = Connection::open(path)?;
+        let lock = Self::acquire_lock_wait(&root.join(".data/lock"), LOCK_WAIT)?;
+        let mut db = Connection::open(path)?;
+        // A transaction takes the write lock when it begins, where `busy_timeout` applies:
+        // a publication that has released the writer lock stays safe next to an import.
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
         db.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000;",
         )?;
-        if check_integrity {
-            let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-            if check != "ok" {
-                return Err(format!("archive is damaged: {check}").into());
-            }
-        }
         let mut version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => {
@@ -277,7 +270,7 @@ impl Store {
         let store = Self {
             db,
             root: root.to_owned(),
-            _lock: lock,
+            lock: Some(lock),
         };
         if version == 6 {
             // Receipt tables are removed, so keep a copy of the database first.
@@ -360,6 +353,29 @@ impl Store {
         }
         tx.commit()?;
         Ok((key, counts))
+    }
+
+    /// The writer lock for one short step of a run that released it.
+    pub fn writer(&self) -> Result<File> {
+        Self::acquire_lock_wait(&self.root.join(".data/lock"), LOCK_WAIT)
+    }
+
+    /// Lets imports run while this process waits on the network. Every write it still
+    /// makes is a transaction of its own, which SQLite keeps apart from other writers.
+    pub fn release_writer(&mut self) {
+        self.lock = None;
+    }
+
+    /// Takes the writer lock back, waiting out whatever import or sync is running.
+    pub fn reclaim_writer(&mut self) -> Result<()> {
+        if self.lock.is_none() {
+            let wait = std::time::Duration::from_secs(900);
+            self.lock = Some(Self::acquire_lock_wait(
+                &self.root.join(".data/lock"),
+                wait,
+            )?);
+        }
+        Ok(())
     }
 
     pub fn backup(&self) -> Result<()> {

@@ -51,7 +51,7 @@ fn snapshot(
 pub fn handle(root: &Path, v: &Value, service: &str) -> Result<Value> {
     let account = field(v, "account")?;
     let op = field(v, "op")?;
-    let mut s = Store::open_writer(root)?;
+    let mut s = Store::open(root)?;
     if op == "sync-state" {
         return snapshot(&s.db, service, account, v);
     }

@@ -76,7 +76,7 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
         return crate::checkpoint::handle(root, v, service);
     }
     if v["op"] == "prepare" {
-        let mut store = Store::open_writer(root)?;
+        let mut store = Store::open(root)?;
         let built = crate::build::run(&mut store)?;
         store.backup()?;
         return Ok(json!({"ok":true,"built":built}));
@@ -144,7 +144,7 @@ fn import(root: &std::path::Path, v: &Value) -> Result<Value> {
     if messages.is_empty() {
         return Err("empty conversation".into());
     }
-    let mut store = Store::open_writer(root)?;
+    let mut store = Store::open(root)?;
     // Older AI Studio imports used positional ch_N keys. Reuse matching
     // archive identities without renaming rows or changing published parts.
     let mut aliases = std::collections::HashMap::new();

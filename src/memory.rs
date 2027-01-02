@@ -51,7 +51,7 @@ pub fn save(root: &Path, service: &str, v: &Value) -> Result<Value> {
         }
     }
 
-    let mut store = Store::open_writer(root)?;
+    let mut store = Store::open(root)?;
     let changed = record(&mut store, service, account, &incoming)?;
     let manifest = rebuild_active(&store, root)?;
     Ok(json!({"ok":true,"revisions":changed,"parts":manifest.len()}))
