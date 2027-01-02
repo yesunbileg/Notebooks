@@ -4,6 +4,7 @@ use crate::build::write_atomic;
 use crate::model::{Conversation, Result, sha256_hex, title_from};
 use crate::scan::{Cache, Source, parallel};
 use crate::store::{Counts, Store, private_dir};
+use crate::time::step;
 use crate::{agy, codex, memory, opencode};
 use rusqlite::params;
 use std::collections::{BTreeMap, HashSet};
@@ -11,6 +12,8 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Report {
@@ -60,6 +63,34 @@ impl Report {
             Ok(count) => self.counts.skipped += count,
             Err(e) => self.fail(id, e),
         }
+    }
+}
+
+/// A save, made by a reader and run by the only writer.
+type Job = Box<dyn FnOnce(&mut Store, &mut Report) -> Result<()> + Send>;
+
+/// Where a tool's reader sends what it read. Bounded, so parsed chats do not pile up.
+struct Writer {
+    tool: &'static str,
+    jobs: SyncSender<(&'static str, Job)>,
+}
+
+impl Writer {
+    fn save(
+        &self,
+        job: impl FnOnce(&mut Store, &mut Report) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.jobs
+            .send((self.tool, Box::new(job)))
+            .map_err(|_| "the archive writer stopped".into())
+    }
+
+    fn fail(&self, what: impl Into<String>, error: impl std::fmt::Display) -> Result<()> {
+        let (what, error) = (what.into(), error.to_string());
+        self.save(move |_, report| {
+            report.fail(&what, error);
+            Ok(())
+        })
     }
 }
 
@@ -170,9 +201,9 @@ fn extract_uuids(text: &str, out: &mut HashSet<String>) {
     }
 }
 
-fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
+fn read_codex(root: &Path, cache: &Cache, out: &Writer) -> Result<()> {
     let home = dir_from("CODEX_HOME", ".codex")?;
-    let raw_dir = store.root.join(".data/raw/codex-local");
+    let raw_dir = root.join(".data/raw/codex-local");
     private_dir(&raw_dir)?;
     let mut files = Vec::new();
     let state = dir_from("XDG_STATE_HOME", ".local/state")?;
@@ -187,7 +218,6 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     }
     files.sort();
 
-    let cache = Cache::load(&store.db)?;
     let checked = raw_enabled().then_some(raw_dir.as_path());
     let mut name_uuids = HashSet::new();
     let mut names = Vec::with_capacity(files.len());
@@ -254,14 +284,17 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
                 }
             }
             Ok(None) => seen_files.push((index, snap, None)),
-            Err(e) => report.fail(&sources[index].path.display().to_string(), e),
+            Err(e) => out.fail(sources[index].path.display().to_string(), e)?,
         }
     }
 
-    let titles = codex::threads(&home).unwrap_or_else(|e| {
-        report.fail("Codex thread index", e);
-        Default::default()
-    });
+    let titles = match codex::threads(&home) {
+        Ok(titles) => titles,
+        Err(e) => {
+            out.fail("Codex thread index", e)?;
+            Default::default()
+        }
+    };
     let missing: HashSet<&String> = titles
         .keys()
         .filter(|id| {
@@ -275,16 +308,20 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
             }
         })
         .collect();
-    for (id, parsed) in codex::history(&home, &missing).unwrap_or_else(|e| {
-        report.fail("Codex history", e);
-        Vec::new()
-    }) {
+    let history = match codex::history(&home, &missing) {
+        Ok(history) => history,
+        Err(e) => {
+            out.fail("Codex history", e)?;
+            Vec::new()
+        }
+    };
+    for (id, parsed) in history {
         match parsed {
             Ok(Some(conversation)) => {
                 found.insert(id, conversation);
             }
             Ok(None) => {}
-            Err(e) => report.fail(&format!("codex thread {id}"), e),
+            Err(e) => out.fail(format!("codex thread {id}"), e)?,
         }
     }
     let lost: HashSet<&String> = missing
@@ -299,17 +336,43 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
         })
         .collect();
     // The prompt history is a fallback: if it fails, the sessions found above are still saved.
-    let recovered = codex::prompts(&home, &lost).unwrap_or_else(|e| {
-        report.fail("Codex prompt history", e);
-        Vec::new()
-    });
+    let recovered = match codex::prompts(&home, &lost) {
+        Ok(recovered) => recovered,
+        Err(e) => {
+            out.fail("Codex prompt history", e)?;
+            Vec::new()
+        }
+    };
     let empty = lost.len().saturating_sub(recovered.len());
+    if empty > 0 {
+        println!("Codex threads with no stored messages: {empty}");
+    }
     if !recovered.is_empty() {
         println!(
             "Codex threads with only your prompts left: {}",
             recovered.len()
         );
     }
+    let unchanged: Vec<String> = unchanged.into_iter().map(str::to_owned).collect();
+    out.save(move |store, report| {
+        save_codex(
+            store, report, &home, found, recovered, titles, unchanged, &sources, seen_files,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_codex(
+    store: &mut Store,
+    report: &mut Report,
+    home: &Path,
+    mut found: BTreeMap<String, Conversation>,
+    recovered: Vec<Conversation>,
+    titles: std::collections::HashMap<String, String>,
+    unchanged: Vec<String>,
+    sources: &[Source],
+    seen_files: Vec<(usize, String, Option<String>)>,
+) -> Result<()> {
     // history.jsonl truncates rollout timestamps to seconds. Match occurrences
     // against the archive without hiding additional prompts in a lost thread.
     for mut c in recovered {
@@ -340,9 +403,6 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
             }
         }
     }
-    if empty > 0 {
-        println!("Codex threads with no stored messages: {empty}");
-    }
 
     let mut unsaved = HashSet::new();
     for (id, mut conversation) in found {
@@ -360,7 +420,7 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     for id in &unchanged {
         report.unchanged(store, "codex", id);
         // A thread renamed in Codex keeps its rollout files as they are.
-        if let Some(title) = titles.get(*id).filter(|t| !t.is_empty()) {
+        if let Some(title) = titles.get(id).filter(|t| !t.is_empty()) {
             store
                 .db
                 .prepare_cached(
@@ -379,12 +439,12 @@ fn sync_codex(store: &mut Store, report: &mut Report) -> Result<()> {
     tx.commit()?;
     // A missing home means nothing to read, not that the memory was deleted.
     if home.is_dir() {
-        memory::sync_local(store, "codex", "local", &codex::memory(&home)?)?;
+        memory::sync_local(store, "codex", "local", &codex::memory(home)?)?;
     }
     Ok(())
 }
 
-fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
+fn read_agy(root: &Path, cache: &Cache, out: &Writer) -> Result<()> {
     let home = dir_from("AGY_HOME", ".gemini/antigravity-cli")?;
     let mut roots = vec![home.join("brain")];
     for sub in ["backups", "archives", "archived_sessions"] {
@@ -396,11 +456,11 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
     if let Some(paths) = env::var_os("AGY_BACKUP_ROOTS") {
         for path in env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
             if let Err(e) = find_brains(&path, &mut roots) {
-                report.fail(&path.display().to_string(), e);
+                out.fail(path.display().to_string(), e)?;
             }
         }
     }
-    let raw_dir = store.root.join(".data/raw/agy-local");
+    let raw_dir = root.join(".data/raw/agy-local");
     let live_brain = home.join("brain");
     private_dir(&raw_dir)?;
 
@@ -429,12 +489,14 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
         }
     }
 
-    let cache = Cache::load(&store.db)?;
     let checked = raw_enabled().then_some(raw_dir.as_path());
     let mut changed = Vec::with_capacity(sessions.len());
     for (id, sources) in sessions {
         if sources.iter().all(|s| cache.unchanged(s, checked)) {
-            report.unchanged(store, "agy", &id);
+            out.save(move |store, report| {
+                report.unchanged(store, "agy", &id);
+                Ok(())
+            })?;
         } else {
             changed.push((id, sources));
         }
@@ -463,29 +525,42 @@ fn sync_agy(store: &mut Store, report: &mut Report) -> Result<()> {
     // In batches, so parsed sessions do not pile up in memory.
     for batch in changed.chunks(64) {
         for ((id, sources), files) in batch.iter().zip(parallel(batch, read)) {
-            let what = format!("agy conversation {id}");
-            let mut seen = HashSet::new();
-            for (source, (raw, parsed)) in sources.iter().zip(files) {
-                let parsed = match parsed {
-                    Ok(parsed) => parsed,
-                    Err(e) => {
-                        report.fail(&what, e);
-                        continue;
-                    }
-                };
-                let conversation = parsed.conversation.and_then(|mut c| {
-                    c.messages.retain(|m| seen.insert(m.id.clone()));
-                    (!c.messages.is_empty()).then_some(c)
-                });
-                let saved = report.save(store, &what, Ok(conversation));
-                // A damaged file is read again, so its failure keeps being reported.
-                if saved && parsed.damaged.is_empty() {
-                    Cache::remember(&store.db, source, &raw, Some(id))?;
-                }
-                for line in parsed.damaged {
-                    report.fail(&format!("{what} (other lines imported)"), line);
-                }
+            let id = id.clone();
+            let stamps: Vec<Source> = sources.clone();
+            out.save(move |store, report| save_agy(store, report, &id, &stamps, files))?;
+        }
+    }
+    Ok(())
+}
+
+fn save_agy(
+    store: &mut Store,
+    report: &mut Report,
+    id: &str,
+    sources: &[Source],
+    files: Vec<(String, std::result::Result<agy::Parsed, String>)>,
+) -> Result<()> {
+    let what = format!("agy conversation {id}");
+    let mut seen = HashSet::new();
+    for (source, (raw, parsed)) in sources.iter().zip(files) {
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                report.fail(&what, e);
+                continue;
             }
+        };
+        let conversation = parsed.conversation.and_then(|mut c| {
+            c.messages.retain(|m| seen.insert(m.id.clone()));
+            (!c.messages.is_empty()).then_some(c)
+        });
+        let saved = report.save(store, &what, Ok(conversation));
+        // A damaged file is read again, so its failure keeps being reported.
+        if saved && parsed.damaged.is_empty() {
+            Cache::remember(&store.db, source, &raw, Some(id))?;
+        }
+        for line in parsed.damaged {
+            report.fail(&format!("{what} (other lines imported)"), line);
         }
     }
     Ok(())
@@ -513,7 +588,17 @@ fn find_brains(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn sync_opencode(store: &mut Store, report: &mut Report) -> Result<()> {
+/// Parse errors as text, so the sessions can cross to the writer thread.
+fn sendable(
+    sessions: opencode::Sessions,
+) -> Vec<(String, std::result::Result<Option<Conversation>, String>)> {
+    sessions
+        .into_iter()
+        .map(|(id, parsed)| (id, parsed.map_err(|e| e.to_string())))
+        .collect()
+}
+
+fn read_opencode(cache: &Cache, out: &Writer) -> Result<()> {
     let data = dir_from("XDG_DATA_HOME", ".local/share")?;
     let mut backups = Vec::new();
     if data.exists() {
@@ -533,29 +618,114 @@ fn sync_opencode(store: &mut Store, report: &mut Report) -> Result<()> {
     // Databases before the older JSON files, live before backups: an old copy never
     // overwrites a session.
     let mut seen = HashSet::new();
-    let mut save = |store: &mut Store, report: &mut Report, sessions: opencode::Sessions| {
-        for (id, parsed) in sessions {
-            if seen.insert(id.clone()) {
-                report.save(store, &format!("opencode session {id}"), parsed);
-            }
-        }
-    };
     for database in databases.iter().filter(|path| path.exists()) {
-        match opencode::read(database) {
-            Ok(sessions) => save(store, report, sessions),
-            Err(e) => report.fail(&database.display().to_string(), e),
+        let mut stamps = std::collections::HashMap::new();
+        let mut unchanged = Vec::new();
+        let sessions = opencode::read_changed(database, |id, stamp| {
+            if seen.contains(id) {
+                return false;
+            }
+            let Some(stamp) = stamp else {
+                return true;
+            };
+            let key = format!("opencode:{}\0{id}", database.display());
+            let source = Cache::keyed(key, stamp);
+            if cache.unchanged(&source, None) {
+                unchanged.push(id.to_owned());
+                false
+            } else {
+                stamps.insert(id.to_owned(), source);
+                true
+            }
+        });
+        match sessions {
+            Ok(mut sessions) => {
+                sessions.retain(|(id, _)| seen.insert(id.clone()));
+                seen.extend(unchanged.iter().cloned());
+                let sessions = sendable(sessions);
+                out.save(move |store, report| {
+                    for id in unchanged {
+                        report.unchanged(store, "opencode", &id);
+                    }
+                    for (id, parsed) in sessions {
+                        let parsed = parsed.map_err(Into::into);
+                        if report.save(store, &format!("opencode session {id}"), parsed)
+                            && let Some(source) = stamps.get(&id)
+                        {
+                            Cache::remember(&store.db, source, "", None)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Err(e) => out.fail(database.display().to_string(), e)?,
         }
     }
     for root in databases.iter().filter_map(|path| path.parent()) {
         match opencode::read_files(root) {
-            Ok(sessions) => save(store, report, sessions),
-            Err(e) => report.fail(&root.display().to_string(), e),
+            Ok(mut sessions) => {
+                sessions.retain(|(id, _)| seen.insert(id.clone()));
+                let sessions = sendable(sessions);
+                out.save(move |store, report| {
+                    for (id, parsed) in sessions {
+                        let parsed = parsed.map_err(Into::into);
+                        report.save(store, &format!("opencode session {id}"), parsed);
+                    }
+                    Ok(())
+                })?;
+            }
+            Err(e) => out.fail(root.display().to_string(), e)?,
         }
     }
     Ok(())
 }
 
-/// A backup is stale after any write, by this run or by anything since it was taken.
+/// Reads the named tools at the same time and saves what they send, one job at a time.
+fn read_and_save(store: &mut Store, report: &mut Report, tools: &[&str]) -> Result<()> {
+    let cache = Cache::load(&store.db)?;
+    let (cache, root) = (&cache, store.root.clone());
+    let root = root.as_path();
+    let mut saving = [Duration::ZERO; LOCAL.len()];
+    std::thread::scope(|scope| {
+        let (jobs, queue) = sync_channel::<(&'static str, Job)>(32);
+        for tool in LOCAL.into_iter().filter(|tool| tools.contains(tool)) {
+            let out = Writer {
+                tool,
+                jobs: jobs.clone(),
+            };
+            scope.spawn(move || {
+                let read = step(&format!("{tool} read"), || {
+                    let read = match tool {
+                        "codex" => read_codex(root, cache, &out),
+                        "agy" => read_agy(root, cache, &out),
+                        _ => read_opencode(cache, &out),
+                    };
+                    read.map_err(|e| e.to_string())
+                });
+                if let Err(e) = read {
+                    let _ = out.fail(tool, e);
+                }
+            });
+        }
+        drop(jobs);
+        for (tool, job) in queue {
+            let start = Instant::now();
+            if let Err(e) = job(store, report) {
+                report.fail(tool, e);
+            }
+            if let Some(i) = LOCAL.iter().position(|t| *t == tool) {
+                saving[i] += start.elapsed();
+            }
+        }
+    });
+    for (tool, time) in LOCAL.iter().zip(saving) {
+        if tools.contains(tool) {
+            eprintln!("⏱ {tool} save: {:.1}s", time.as_secs_f64());
+        }
+    }
+    Ok(())
+}
+
 fn backup_is_stale(store: &Store) -> bool {
     let stat = |name: &str| fs::metadata(store.root.join(name)).ok();
     let modified = |m: fs::Metadata| m.modified().ok();
@@ -587,17 +757,7 @@ pub fn run_only(store: &mut Store, tools: &[&str]) -> Result<usize> {
     // One fsync at the end instead of one per conversation. A power loss in between can
     // only drop the newest commits, which the untouched source files provide again.
     store.db.execute_batch("PRAGMA synchronous = NORMAL")?;
-    type Tool = fn(&mut Store, &mut Report) -> Result<()>;
-    for (name, tool) in LOCAL
-        .into_iter()
-        .zip([sync_codex as Tool, sync_agy, sync_opencode])
-    {
-        if tools.contains(&name)
-            && let Err(e) = tool(store, &mut report)
-        {
-            report.fail(name, e);
-        }
-    }
+    read_and_save(store, &mut report, tools)?;
     store.db.execute_batch("PRAGMA synchronous = FULL")?;
     let busy: i64 = store
         .db
@@ -607,7 +767,7 @@ pub fn run_only(store: &mut Store, tools: &[&str]) -> Result<usize> {
     }
 
     if backup_is_stale(store) {
-        store.backup()?;
+        step("backup", || store.backup())?;
     }
     let c = report.counts;
     println!(

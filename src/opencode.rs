@@ -6,7 +6,7 @@
 use crate::model::{Conversation, Message, Result, Role};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// One result per session, so a bad session does not hide the others.
@@ -50,8 +50,64 @@ fn session_rows(db: &Connection, table: &str) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+        [table, column],
+        |r| r.get(0),
+    )?)
+}
+
+/// What each session is made of, without parsing it: per table the row count, the newest
+/// `time_updated` and the data size. `None` for a layout that cannot tell an edit apart.
+fn stamps(db: &Connection, session: &str, message: &str, part: &str) -> Result<Option<Stamps>> {
+    let has_part = has_table(db, part)?;
+    if !has_column(db, session, "time_updated")?
+        || !has_column(db, message, "time_updated")?
+        || has_part && !has_column(db, part, "time_updated")?
+    {
+        return Ok(None);
+    }
+    let mut out = Stamps::new();
+    let mut add = |sql: String| -> Result<()> {
+        let mut query = db.prepare(&sql)?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let stamp: &mut String = out.entry(row.get(0)?).or_default();
+            stamp.push_str(&row.get::<_, String>(1)?);
+        }
+        Ok(())
+    };
+    add(format!(
+        "SELECT id, json_array(title, time_updated) FROM {session}"
+    ))?;
+    add(format!(
+        "SELECT session_id, json_array(count(*), max(time_updated), sum(octet_length(data)))
+         FROM {message} GROUP BY session_id"
+    ))?;
+    if has_part {
+        add(format!(
+            "SELECT m.session_id,
+                 json_array(count(*), max(p.time_updated), sum(octet_length(p.data)))
+             FROM {part} p JOIN {message} m ON m.id=p.message_id GROUP BY m.session_id"
+        ))?;
+    }
+    Ok(Some(out))
+}
+
+type Stamps = HashMap<String, String>;
+
 /// Every session in one database. A migrated database may hold both schemas.
 pub fn read(path: &Path) -> Result<Sessions> {
+    read_changed(path, |_, _| true)
+}
+
+/// The sessions for which `wanted(id, stamp)` is true. The stamps come from the same
+/// snapshot as the content.
+pub fn read_changed(
+    path: &Path,
+    mut wanted: impl FnMut(&str, Option<&str>) -> bool,
+) -> Result<Sessions> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let snapshot = db.transaction()?;
@@ -63,21 +119,30 @@ pub fn read(path: &Path) -> Result<Sessions> {
     let mut out = Sessions::new();
     if v2 {
         let parts = has_table(&snapshot, "session_part")?;
+        let stamps = stamps(&snapshot, "session_v2", "session_message", "session_part")?;
         for (id, title) in session_rows(&snapshot, "session_v2")? {
+            if !wanted(&id, stamp_of(&stamps, &id)) {
+                continue;
+            }
             let result = session_v2(&snapshot, &id, title, parts);
             out.push((id, result));
         }
     }
     if v1 {
         let migrated: HashSet<String> = out.iter().map(|(id, _)| id.clone()).collect();
+        let stamps = stamps(&snapshot, "session", "message", "part")?;
         for (id, title) in session_rows(&snapshot, "session")? {
-            if !migrated.contains(&id) {
+            if !migrated.contains(&id) && wanted(&id, stamp_of(&stamps, &id)) {
                 let result = session_v1(&snapshot, &id, title);
                 out.push((id, result));
             }
         }
     }
     Ok(out)
+}
+
+fn stamp_of<'a>(stamps: &'a Option<Stamps>, id: &str) -> Option<&'a str> {
+    stamps.as_ref()?.get(id).map(String::as_str)
 }
 
 fn session_v2(

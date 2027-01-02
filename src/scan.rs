@@ -34,6 +34,7 @@ fn stamp(path: &Path) -> Option<String> {
 }
 
 /// One source file as it was found by this run.
+#[derive(Clone)]
 pub struct Source {
     pub path: PathBuf,
     /// Taken before the file is read, so a write during the read is noticed next time.
@@ -72,6 +73,14 @@ impl Cache {
     pub fn source(path: PathBuf) -> Source {
         let stamp = stamp(&path);
         Source { path, stamp }
+    }
+
+    /// Something that is not a file of its own, such as one session of a database.
+    pub fn keyed(key: String, stamp: &str) -> Source {
+        Source {
+            path: key.into(),
+            stamp: Some(format!("{}:{stamp}", env!("CARGO_PKG_VERSION"))),
+        }
     }
 
     /// The thread this file held last time, whether or not it changed since.

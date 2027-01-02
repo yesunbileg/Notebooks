@@ -516,3 +516,30 @@ fn verify_requires_manifests_after_generation_but_not_before() {
     assert!(!ok && out.contains("memory-manifest.json"), "{out}");
     assert!(!memory.exists());
 }
+
+#[test]
+fn an_unchanged_opencode_session_is_not_parsed_again() {
+    let s = Sandbox::new("opencode-stamp");
+    let db = s.database("data/opencode/opencode.db");
+    db.execute_batch(
+        r#"CREATE TABLE session(id TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+           CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+           CREATE TABLE part(id TEXT, message_id TEXT, time_updated INTEGER, data TEXT);
+           INSERT INTO session VALUES('ses_a','A',1,1);
+           INSERT INTO message VALUES('m1','ses_a',1000,1,'{"role":"user","time":{"created":1000}}');
+           INSERT INTO part VALUES('p1','m1',1,'{"type":"text","text":"first"}');"#,
+    )
+    .unwrap();
+    assert!(s.run("sync").1.contains("New: 1"));
+    // Unreadable now, but nothing it is made of says it changed: it is not parsed.
+    db.execute_batch("UPDATE part SET data=replace(data,'\"text\",','\"wxyz\",')")
+        .unwrap();
+    let (ok, out) = s.run("sync");
+    assert!(ok && out.contains("Skipped: 1  Failed: 0"), "{out}");
+    db.execute_batch(
+        r#"UPDATE part SET data='{"type":"text","text":"edited"}', time_updated=2"#,
+    )
+    .unwrap();
+    let (ok, out) = s.run("sync");
+    assert!(ok && out.contains("Changed: 1"), "{out}");
+}
